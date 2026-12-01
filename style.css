@@ -92,7 +92,7 @@ select option { background: #1a1a22; }
 textarea { resize: vertical; line-height: 1.5; }
 .search { width: 220px; }
 .quick-add { display: flex; gap: 8px; }
-.quick-add select { width: 140px; flex-shrink: 0; }
+.quick-add .who-input { width: 130px; flex-shrink: 0; }
 
 /* Toggle */
 .toggle { display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; user-select: none; margin: 6px 0; }
@@ -250,6 +250,7 @@ input[type=range].unset::-moz-range-thumb { background: var(--muted); }
   .import-opts { grid-template-columns: 1fr; }
   .quick-add { flex-wrap: wrap; }
   .quick-add input { flex: 1 1 100%; }
-  .quick-add select { flex: 1; width: auto; }
+  .quick-add .who-input { flex: 1; width: auto; }
   .search { width: 100%; }
 }
+.movie [data-toggle] { cursor: pointer; }

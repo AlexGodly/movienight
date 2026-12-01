@@ -570,6 +570,8 @@ const metricLabel = () => ({ avg: 'avg rating', total: 'total points', count: 'm
 function renderBoard() {
   const rows = sortBoard(computeBoard());
   const medals = ['🥇', '🥈', '🥉'];
+  $('#podium').style.gridTemplateColumns = `repeat(${Math.max(1, Math.min(3, rows.length))}, minmax(0, ${rows.length >= 3 ? '1fr' : '280px'}))`;
+  $('#podium').style.justifyContent = 'center';
   $('#podium').innerHTML = rows.length
     ? rows.slice(0, 3).map((r, i) => `
       <div class="pod p${i + 1}">
@@ -727,7 +729,7 @@ function renderAll() {
   const last = watched()[0];
   $('#lastWatched').innerHTML = last
     ? `<div class="last-row"><div><b>${esc(last.title)}</b><div class="muted small">by ${esc(personName(last.by))}</div></div>
-       ${avgOf(last) != null ? `<div class="score" style="font-size:26px;min-width:0">${fmt(avgOf(last))}</div>` : `<button class="btn sm gold" onclick="void 0" data-rate-last="${last.id}">Rate it</button>`}</div>`
+       ${avgOf(last) != null ? `<div class="score" style="font-size:26px;min-width:0">${fmt(avgOf(last))}</div>` : `<button class="btn sm gold" data-rate-last="${last.id}">Rate it</button>`}</div>`
     : 'Nothing yet — spin it!';
 
   Object.entries(settingMap).forEach(([id, key]) => { $('#' + id).checked = !!state.settings[key]; });
@@ -741,6 +743,7 @@ window.addEventListener('storage', e => { if (e.key === KEY) { state = load(); r
 document.fonts?.ready.then(drawWheel);
 
 renderAll();
+window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (['wheel', 'list', 'history', 'board', 'crew'].includes(v)) showView(v); });
 const startView = location.hash.slice(1);
 if (['wheel', 'list', 'history', 'board', 'crew'].includes(startView)) showView(startView);
 })();

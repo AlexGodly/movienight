@@ -47,7 +47,7 @@
           <h3>Quick add</h3>
           <form id="quickAdd" class="quick-add">
             <input id="qaTitle" placeholder="Movie title" autocomplete="off" required>
-            <select id="qaBy" class="who-select"></select>
+            <input id="qaBy" list="peopleList" placeholder="Who?" autocomplete="off" class="who-input">
             <button class="btn gold" type="submit">Add</button>
           </form>
           <div class="row-actions">
@@ -164,6 +164,7 @@
         <h3>Settings</h3>
         <label class="toggle"><input type="checkbox" id="setSound"><span></span> Wheel tick sound</label>
         <label class="toggle"><input type="checkbox" id="setConfetti"><span></span> Confetti on pick</label>
+        <label class="toggle"><input type="checkbox" id="setSelf"><span></span> Leaderboard ignores people rating their own pick</label>
         <hr>
         <button class="btn danger" id="resetAll">Delete everything</button>
       </div>
@@ -212,7 +213,7 @@
     <h2 id="aHead">Add a movie</h2>
     <form id="addForm" class="form">
       <label>Title<input id="aTitle" required autocomplete="off"></label>
-      <label>Recommended by<select id="aBy" class="who-select"></select></label>
+      <label>Recommended by<input id="aBy" list="peopleList" placeholder="Name (new names get added to the crew)" autocomplete="off"></label>
       <label class="toggle"><input type="checkbox" id="aSeen"><span></span> Recommender has already seen it</label>
       <label class="toggle"><input type="checkbox" id="aNotify" checked><span></span> Tell them about the watch party</label>
       <label class="toggle"><input type="checkbox" id="aSeries"><span></span> Part of a series (put the next one on the wheel after watching)</label>
@@ -231,7 +232,7 @@
     <p class="muted small">One movie per line. You can add who recommended it after a dash: <code>Friday the 13th - Alex</code></p>
     <textarea id="iText" rows="9" placeholder="Interstellar&#10;Friday the 13th - Alex&#10;The Batman - Alex"></textarea>
     <div class="import-opts">
-      <label>Recommended by (if no name on the line)<select id="iBy" class="who-select"></select></label>
+      <label>Recommended by (if no name on the line)<input id="iBy" list="peopleList" placeholder="Name" autocomplete="off"></label>
       <label class="toggle"><input type="checkbox" id="iSeen"><span></span> They've seen them</label>
       <label class="toggle"><input type="checkbox" id="iNotify" checked><span></span> Tell them about the watch party</label>
       <label class="toggle"><input type="checkbox" id="iDash" checked><span></span> Read names after a dash</label>
@@ -255,10 +256,11 @@
   </div>
 </div>
 
+<datalist id="peopleList"></datalist>
 <div class="toast" id="toast"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+<script src="vendor/chart.umd.min.js"></script>
+<script src="vendor/confetti.browser.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
