@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Movie Night — Spin the Wheel</title>
+<meta name="description" content="Spin the wheel, pick a movie, rate it, and see who recommends the best films.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="bg-glow"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">🎬</span>
+    <span class="brand-name">Movie <em>Night</em></span>
+  </div>
+  <nav class="tabs" id="tabs">
+    <button data-view="wheel" class="active">Wheel</button>
+    <button data-view="list">List <span class="pill" id="poolCount">0</span></button>
+    <button data-view="history">Watched</button>
+    <button data-view="board">Leaderboard</button>
+    <button data-view="crew">Crew</button>
+  </nav>
+</header>
+
+<main>
+  <!-- WHEEL -->
+  <section class="view active" id="view-wheel">
+    <div class="wheel-layout">
+      <div class="wheel-stage">
+        <div class="pointer"></div>
+        <canvas id="wheel" width="1040" height="1040"></canvas>
+        <button class="spin-btn" id="spinBtn">SPIN</button>
+        <div class="wheel-empty" id="wheelEmpty">
+          <p>The wheel is empty.</p>
+          <button class="btn gold" data-open="import">Add movies</button>
+        </div>
+      </div>
+
+      <aside class="side">
+        <div class="card">
+          <h3>Quick add</h3>
+          <form id="quickAdd" class="quick-add">
+            <input id="qaTitle" placeholder="Movie title" autocomplete="off" required>
+            <select id="qaBy" class="who-select"></select>
+            <button class="btn gold" type="submit">Add</button>
+          </form>
+          <div class="row-actions">
+            <button class="btn ghost" data-open="import">📋 Paste a list</button>
+            <button class="btn ghost" data-open="add">More options</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>On the wheel</h3>
+          <div class="stat-grid">
+            <div><b id="sPool">0</b><span>movies</span></div>
+            <div><b id="sWatched">0</b><span>watched</span></div>
+            <div><b id="sPeople">0</b><span>in crew</span></div>
+          </div>
+          <div id="skippedBox" class="skipped hidden">
+            <div class="skipped-head">
+              <span>Skipped this round</span>
+              <button class="link" id="clearSkipped">Put them back</button>
+            </div>
+            <div class="chips" id="skippedChips"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Last watched</h3>
+          <div id="lastWatched" class="muted">Nothing yet — spin it!</div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- LIST -->
+  <section class="view" id="view-list">
+    <div class="view-head">
+      <div>
+        <h1>The List</h1>
+        <p class="muted">Everything that can land on the wheel.</p>
+      </div>
+      <div class="head-actions">
+        <input class="search" id="listSearch" placeholder="Search…">
+        <button class="btn ghost" data-open="import">📋 Paste list</button>
+        <button class="btn gold" data-open="add">+ Add movie</button>
+      </div>
+    </div>
+    <div class="movie-list" id="movieList"></div>
+  </section>
+
+  <!-- HISTORY -->
+  <section class="view" id="view-history">
+    <div class="view-head">
+      <div>
+        <h1>Watched</h1>
+        <p class="muted">Every movie night, with everyone's scores.</p>
+      </div>
+    </div>
+    <div class="movie-list" id="historyList"></div>
+  </section>
+
+  <!-- LEADERBOARD -->
+  <section class="view" id="view-board">
+    <div class="view-head">
+      <div>
+        <h1>Leaderboard</h1>
+        <p class="muted">Who recommends the best movies?</p>
+      </div>
+      <div class="segmented" id="boardSort">
+        <button data-sort="avg" class="active">Avg rating</button>
+        <button data-sort="total">Total points</button>
+        <button data-sort="count">Movies watched</button>
+      </div>
+    </div>
+    <div class="podium" id="podium"></div>
+    <div class="board-grid">
+      <div class="card">
+        <table class="board-table" id="boardTable"></table>
+      </div>
+      <div class="card chart-card">
+        <h3 id="chartTitle">Average rating by recommender</h3>
+        <div class="chart-wrap"><canvas id="boardChart"></canvas></div>
+      </div>
+    </div>
+    <div class="card chart-card">
+      <h3>Every movie night</h3>
+      <p class="muted small">Average score of each movie, coloured by who recommended it.</p>
+      <div class="chart-wrap tall"><canvas id="timelineChart"></canvas></div>
+    </div>
+  </section>
+
+  <!-- CREW -->
+  <section class="view" id="view-crew">
+    <div class="view-head">
+      <div>
+        <h1>The Crew</h1>
+        <p class="muted">Friends who recommend and rate movies.</p>
+      </div>
+    </div>
+    <div class="crew-layout">
+      <div class="card">
+        <form id="addPerson" class="quick-add">
+          <input id="personName" placeholder="Friend's name" autocomplete="off" required>
+          <button class="btn gold">Add</button>
+        </form>
+        <div id="crewList" class="crew-list"></div>
+      </div>
+      <div class="card">
+        <h3>Share & backup</h3>
+        <p class="muted small">Your list is saved in this browser. To give your friends the same list (or move it to another device), download a backup and load it on their side.</p>
+        <div class="row-actions">
+          <button class="btn gold" id="exportBtn">⬇ Download backup</button>
+          <label class="btn ghost file-btn">⬆ Load backup<input type="file" id="importFile" accept=".json,application/json"></label>
+        </div>
+        <hr>
+        <h3>Settings</h3>
+        <label class="toggle"><input type="checkbox" id="setSound"><span></span> Wheel tick sound</label>
+        <label class="toggle"><input type="checkbox" id="setConfetti"><span></span> Confetti on pick</label>
+        <hr>
+        <button class="btn danger" id="resetAll">Delete everything</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- MODALS -->
+<div class="modal" id="m-result">
+  <div class="modal-card result-card">
+    <div class="result-label">Tonight's pick</div>
+    <h2 class="result-title" id="rTitle"></h2>
+    <div class="result-meta" id="rMeta"></div>
+    <div class="result-actions">
+      <button class="btn ghost big" id="rReroll">↻ Skip & reroll</button>
+      <button class="btn gold big" id="rWatch">🍿 Watch it</button>
+    </div>
+    <button class="link center" data-close>Close</button>
+  </div>
+</div>
+
+<div class="modal" id="m-watch">
+  <div class="modal-card">
+    <button class="x" data-close>×</button>
+    <h2 id="wTitle"></h2>
+    <p class="muted" id="wSub"></p>
+    <div class="series-box" id="wSeriesBox">
+      <label class="toggle"><input type="checkbox" id="wSeries"><span></span> It's a series — put the next part on the wheel</label>
+      <div id="wNextWrap" class="hidden">
+        <input id="wNext" placeholder="Next movie title">
+        <p class="muted small">Same recommender & settings carry over.</p>
+      </div>
+    </div>
+    <h3>Ratings <span class="muted small">(you can also rate later)</span></h3>
+    <div id="wRatings" class="ratings"></div>
+    <div class="modal-actions">
+      <button class="btn ghost" data-close>Cancel</button>
+      <button class="btn gold" id="wSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="m-add">
+  <div class="modal-card">
+    <button class="x" data-close>×</button>
+    <h2 id="aHead">Add a movie</h2>
+    <form id="addForm" class="form">
+      <label>Title<input id="aTitle" required autocomplete="off"></label>
+      <label>Recommended by<select id="aBy" class="who-select"></select></label>
+      <label class="toggle"><input type="checkbox" id="aSeen"><span></span> Recommender has already seen it</label>
+      <label class="toggle"><input type="checkbox" id="aNotify" checked><span></span> Tell them about the watch party</label>
+      <label class="toggle"><input type="checkbox" id="aSeries"><span></span> Part of a series (put the next one on the wheel after watching)</label>
+      <div class="modal-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button class="btn gold" id="aSubmit">Add</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal" id="m-import">
+  <div class="modal-card wide">
+    <button class="x" data-close>×</button>
+    <h2>Paste a list</h2>
+    <p class="muted small">One movie per line. You can add who recommended it after a dash: <code>Friday the 13th - Alex</code></p>
+    <textarea id="iText" rows="9" placeholder="Interstellar&#10;Friday the 13th - Alex&#10;The Batman - Alex"></textarea>
+    <div class="import-opts">
+      <label>Recommended by (if no name on the line)<select id="iBy" class="who-select"></select></label>
+      <label class="toggle"><input type="checkbox" id="iSeen"><span></span> They've seen them</label>
+      <label class="toggle"><input type="checkbox" id="iNotify" checked><span></span> Tell them about the watch party</label>
+      <label class="toggle"><input type="checkbox" id="iDash" checked><span></span> Read names after a dash</label>
+    </div>
+    <div class="modal-actions">
+      <label class="btn ghost file-btn">Load .txt file<input type="file" id="iFile" accept=".txt,text/plain,.csv"></label>
+      <span class="muted small grow" id="iPreview"></span>
+      <button class="btn gold" id="iSubmit">Add to wheel</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="m-confirm">
+  <div class="modal-card small">
+    <h2 id="cTitle">Are you sure?</h2>
+    <p class="muted" id="cText"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" data-close>Cancel</button>
+      <button class="btn danger" id="cOk">Yes</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
