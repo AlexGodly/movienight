@@ -24,6 +24,7 @@
     <button data-view="list">List <span class="pill" id="poolCount">0</span></button>
     <button data-view="history">Watched</button>
     <button data-view="board">Leaderboard</button>
+    <button data-view="trophies">Trophies 🏆</button>
     <button data-view="crew">Crew</button>
   </nav>
 </header>
@@ -44,25 +45,32 @@
 
       <aside class="side">
         <div class="card">
-          <h3>Quick add</h3>
-          <form id="quickAdd" class="quick-add">
+          <h3>Add a movie</h3>
+          <form id="quickAdd" class="qa">
             <input id="qaTitle" placeholder="Movie title" autocomplete="off" required>
-            <input id="qaBy" list="peopleList" placeholder="Who?" autocomplete="off" class="who-input">
-            <button class="btn gold" type="submit">Add</button>
+            <input id="qaBy" list="peopleList" placeholder="Recommended by…" autocomplete="off">
+            <div class="opt-pills">
+              <label class="opt"><input type="checkbox" id="qaSeen"><span>✓ They've seen it</span></label>
+              <label class="opt"><input type="checkbox" id="qaNotify" checked><span>🔔 Invite them</span></label>
+              <label class="opt"><input type="checkbox" id="qaSeries"><span>🎞 Series</span></label>
+            </div>
+            <div class="qa-actions">
+              <button class="btn gold grow" type="submit">Add to wheel</button>
+              <button class="btn ghost" type="button" data-open="import" title="Paste many at once">📋 Paste list</button>
+            </div>
           </form>
-          <div class="row-actions">
-            <button class="btn ghost" data-open="import">📋 Paste a list</button>
-            <button class="btn ghost" data-open="add">More options</button>
-          </div>
         </div>
 
-        <div class="card">
-          <h3>On the wheel</h3>
-          <div class="stat-grid">
-            <div><b id="sPool">0</b><span>movies</span></div>
-            <div><b id="sWatched">0</b><span>watched</span></div>
-            <div><b id="sPeople">0</b><span>in crew</span></div>
+        <div class="card entries-card">
+          <div class="entries-head">
+            <h3>Entries <span class="pill" id="entryCount">0</span></h3>
+            <div class="entries-tools">
+              <button class="btn sm ghost" id="shuffleBtn" title="Shuffle">🔀 Shuffle</button>
+              <button class="btn sm ghost" id="sortBtn" title="Sort A–Z">A–Z</button>
+            </div>
           </div>
+          <textarea id="entries" spellcheck="false" placeholder="Type one movie per line…&#10;Interstellar - Alex&#10;Friday the 13th - Alex"></textarea>
+          <p class="muted small entries-hint">One per line. Add <code>- Name</code> for who recommended it. The wheel updates as you type.</p>
           <div id="skippedBox" class="skipped hidden">
             <div class="skipped-head">
               <span>Skipped this round</span>
@@ -114,11 +122,24 @@
         <h1>Leaderboard</h1>
         <p class="muted">Who recommends the best movies?</p>
       </div>
+      <div class="board-controls">
+      <div class="segmented" id="boardPeriod">
+        <button data-period="week" class="active">Week</button>
+        <button data-period="month">Month</button>
+        <button data-period="year">Year</button>
+        <button data-period="all">All time</button>
+      </div>
       <div class="segmented" id="boardSort">
         <button data-sort="avg" class="active">Avg rating</button>
         <button data-sort="total">Total points</button>
         <button data-sort="count">Movies watched</button>
       </div>
+      </div>
+    </div>
+    <div class="period-nav" id="periodNav">
+      <button class="btn sm ghost" id="periodPrev">‹</button>
+      <div class="period-label" id="periodLabel"></div>
+      <button class="btn sm ghost" id="periodNext">›</button>
     </div>
     <div class="podium" id="podium"></div>
     <div class="board-grid">
@@ -137,6 +158,27 @@
     </div>
   </section>
 
+  <!-- TROPHIES -->
+  <section class="view" id="view-trophies">
+    <div class="view-head">
+      <div>
+        <h1>Best Taste Awards</h1>
+        <p class="muted">Every week, month and year, the recommender whose picks got the highest average rating wins a trophy. Handed out automatically.</p>
+      </div>
+    </div>
+    <div class="champs" id="champs"></div>
+    <div class="trophy-grid">
+      <div class="card">
+        <h3>Trophy cabinet</h3>
+        <div id="cabinet"></div>
+      </div>
+      <div class="card">
+        <h3>Hall of fame</h3>
+        <div id="hallOfFame" class="hof"></div>
+      </div>
+    </div>
+  </section>
+
   <!-- CREW -->
   <section class="view" id="view-crew">
     <div class="view-head">
@@ -151,7 +193,9 @@
           <input id="personName" placeholder="Friend's name" autocomplete="off" required>
           <button class="btn gold">Add</button>
         </form>
+        <p class="muted small" style="margin:14px 0 0">Tap a picture to change it · drag ⠿ (or use the arrows) to reorder.</p>
         <div id="crewList" class="crew-list"></div>
+        <input type="file" id="photoInput" accept="image/*" hidden>
       </div>
       <div class="card">
         <h3>Share & backup</h3>
@@ -182,7 +226,10 @@
       <button class="btn ghost big" id="rReroll">↻ Skip & reroll</button>
       <button class="btn gold big" id="rWatch">🍿 Watch it</button>
     </div>
-    <button class="link center" data-close>Close</button>
+    <div class="result-extra">
+      <button class="link" id="rCopy">📋 Copy watch-party invite</button>
+      <button class="link muted-link" data-close>Close</button>
+    </div>
   </div>
 </div>
 

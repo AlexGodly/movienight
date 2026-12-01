@@ -20,6 +20,8 @@ let currentPick = null;
 let spinning = false;
 let rotation = 0;
 let boardSort = 'avg';
+let boardPeriod = 'week';
+let periodOffset = 0;
 let charts = {};
 
 function blank() {
@@ -105,6 +107,7 @@ function confirmBox(title, text, okLabel = 'Yes') {
 function avatar(id, cls = '') {
   const p = person(id);
   const color = p ? p.color : '#55535c';
+  if (p && p.photo) return `<span class="avatar photo ${cls}" style="background:${color} url('${p.photo}')" title="${esc(p.name)}"></span>`;
   return `<span class="avatar ${cls}" style="background:${color}" title="${esc(p ? p.name : 'Nobody')}">${esc(p ? initials(p.name) : '?')}</span>`;
 }
 function badges(m, { compact = false } = {}) {
@@ -128,6 +131,7 @@ function showView(v) {
   $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + v));
   if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
   if (v === 'board') renderBoard();
+  if (v === 'trophies') renderTrophies();
   if (v === 'wheel') drawWheel();
   window.scrollTo({ top: 0 });
 }
@@ -285,6 +289,16 @@ $('#rWatch').addEventListener('click', () => {
   closeModal('result');
   openWatch(currentPick.id, 'watch');
 });
+$('#rCopy').addEventListener('click', async () => {
+  const m = currentPick; if (!m) return;
+  const who = m.by ? personName(m.by) : '';
+  let txt = `🎬 Movie night! We're watching ${m.title}`;
+  if (who) txt += ` (recommended by ${who})`;
+  txt += '.';
+  if (who && m.notify) txt += ` ${who}, you're invited! 🍿`;
+  try { await navigator.clipboard.writeText(txt); toast('Invite copied — paste it in your group chat'); }
+  catch (e) { toast(txt); }
+});
 $('#clearSkipped').addEventListener('click', () => { skipped.clear(); renderAll(); });
 
 /* ---------- Watch / Rate ---------- */
@@ -387,10 +401,12 @@ $('#quickAdd').addEventListener('submit', e => {
   const title = $('#qaTitle').value.trim();
   if (!title) return;
   const byName = $('#qaBy').value.trim();
-  addMovie({ title, byName });
+  addMovie({ title, byName, seen: $('#qaSeen').checked, notify: $('#qaNotify').checked, series: $('#qaSeries').checked });
   state.lastBy = byName;
   save();
   $('#qaTitle').value = '';
+  $('#qaSeen').checked = false;
+  $('#qaSeries').checked = false;
   $('#qaTitle').focus();
   toast(`Added “${title}”`);
   renderAll();
@@ -443,6 +459,71 @@ $('#iSubmit').addEventListener('click', () => {
   save(); closeModal('import'); renderAll();
   $('#iText').value = ''; updatePreview();
   toast(`Added ${added} movie${added === 1 ? '' : 's'}${dup ? ` · skipped ${dup} already on the list` : ''}`);
+});
+
+/* ---------- Live entries list (like wheelofnames) ---------- */
+const entriesEl = $('#entries');
+function entryLine(m) { return m.by ? `${m.title} - ${personName(m.by)}` : m.title; }
+function entriesText() { return pool().map(entryLine).join('\n'); }
+function parseEntryLine(line, create) {
+  // "Title - Name": the name part only counts if it's short (1–3 words)
+  const m = line.match(/^(.+?)\s+[-–—]\s+([^-–—]{1,40})$/);
+  if (m && m[2].trim().split(/\s+/).length <= 3) {
+    const p = personByName(m[2].trim(), create);
+    if (p || create) return { title: m[1].trim(), pid: p ? p.id : '' , named: true };
+    return { title: m[1].trim(), pid: null, named: true }; // unknown name while typing: keep current
+  }
+  return { title: line.trim(), pid: '', named: false };
+}
+function syncFromEntries(create) {
+  const lines = entriesEl.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => parseEntryLine(l, create));
+  const old = pool();
+  const used = new Set();
+  const match = new Array(lines.length).fill(null);
+  // 1) same title
+  lines.forEach((l, i) => {
+    const hit = old.find(m => !used.has(m.id) && m.title.toLowerCase() === l.title.toLowerCase());
+    if (hit) { match[i] = hit; used.add(hit.id); }
+  });
+  // 2) same position → treat as a rename (keeps its settings)
+  lines.forEach((l, i) => {
+    if (match[i]) return;
+    const hit = old[i] && !used.has(old[i].id) ? old[i] : null;
+    if (hit) { match[i] = hit; used.add(hit.id); }
+  });
+  const newPool = lines.map((l, i) => {
+    let m = match[i];
+    if (!m) {
+      m = { id: uid(), title: l.title, by: '', byWatched: false, notify: true, series: false, status: 'pool', addedAt: Date.now(), watchedAt: null, ratings: {} };
+    }
+    m.title = l.title;
+    if (l.pid !== null) m.by = l.pid;
+    return m;
+  });
+  const removed = old.filter(m => !used.has(m.id));
+  removed.forEach(m => skipped.delete(m.id));
+  state.movies = [...state.movies.filter(m => m.status !== 'pool'), ...newPool];
+  save();
+}
+let entriesTimer;
+entriesEl.addEventListener('input', () => {
+  clearTimeout(entriesTimer);
+  entriesTimer = setTimeout(() => { syncFromEntries(false); renderAll({ keepEntries: true }); }, 250);
+});
+entriesEl.addEventListener('change', () => {
+  clearTimeout(entriesTimer);
+  syncFromEntries(true); renderAll();
+});
+$('#shuffleBtn').addEventListener('click', () => {
+  const p = pool();
+  for (let i = p.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
+  state.movies = [...state.movies.filter(m => m.status !== 'pool'), ...p];
+  save(); renderAll(); toast('Shuffled');
+});
+$('#sortBtn').addEventListener('click', () => {
+  const p = pool().sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
+  state.movies = [...state.movies.filter(m => m.status !== 'pool'), ...p];
+  save(); renderAll(); toast('Sorted A–Z');
 });
 
 /* ---------- Lists ---------- */
@@ -544,11 +625,41 @@ document.addEventListener('keydown', e => {
   }
 });
 
+/* ---------- Periods ---------- */
+function startOfWeek(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return x; }
+function periodRange(type, offset = 0, ref = new Date()) {
+  if (type === 'all') return { type, start: 0, end: Infinity, label: 'All time' };
+  let start, end;
+  if (type === 'week') {
+    start = startOfWeek(ref); start.setDate(start.getDate() + offset * 7);
+    end = new Date(start); end.setDate(end.getDate() + 7);
+  } else if (type === 'month') {
+    start = new Date(ref.getFullYear(), ref.getMonth() + offset, 1);
+    end = new Date(start.getFullYear(), start.getMonth() + 1, 1);
+  } else {
+    start = new Date(ref.getFullYear() + offset, 0, 1);
+    end = new Date(start.getFullYear() + 1, 0, 1);
+  }
+  return { type, start: +start, end: +end, label: periodLabel(type, start, end) };
+}
+function periodLabel(type, start, end) {
+  const s = new Date(start), e = new Date(+end - 1);
+  if (type === 'week') {
+    const sameMonth = s.getMonth() === e.getMonth();
+    const a = s.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const b = e.toLocaleDateString(undefined, sameMonth ? { day: 'numeric' } : { month: 'short', day: 'numeric' });
+    return `${a} – ${b}, ${e.getFullYear()}`;
+  }
+  if (type === 'month') return s.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  return String(s.getFullYear());
+}
+const inRange = (m, r) => (m.watchedAt || 0) >= r.start && (m.watchedAt || 0) < r.end;
+
 /* ---------- Leaderboard ---------- */
-function computeBoard() {
+function computeBoard(range = { start: 0, end: Infinity }) {
   const ignoreSelf = state.settings.ignoreSelf;
   return state.people.map(p => {
-    const movies = watched().filter(m => m.by === p.id);
+    const movies = watched().filter(m => m.by === p.id && inRange(m, range));
     const vals = [];
     movies.forEach(m => Object.entries(m.ratings || {}).forEach(([k, v]) => { if (v > 0 && !(ignoreSelf && k === p.id)) vals.push(v); }));
     const total = vals.reduce((a, b) => a + b, 0);
@@ -567,8 +678,15 @@ function metric(r) {
 }
 const metricLabel = () => ({ avg: 'avg rating', total: 'total points', count: 'movies watched' }[boardSort]);
 
+function currentRange() { return periodRange(boardPeriod, periodOffset); }
 function renderBoard() {
-  const rows = sortBoard(computeBoard());
+  const range = currentRange();
+  $('#periodNav').classList.toggle('hidden', boardPeriod === 'all');
+  const thisOne = { week: 'This week', month: 'This month', year: 'This year' }[boardPeriod];
+  const lastOne = { week: 'Last week', month: 'Last month', year: 'Last year' }[boardPeriod];
+  $('#periodLabel').innerHTML = `${esc(range.label)}<small>${periodOffset === 0 ? thisOne : periodOffset === -1 ? lastOne : '&nbsp;'}</small>`;
+  $('#periodNext').disabled = periodOffset >= 0;
+  const rows = sortBoard(computeBoard(range));
   const medals = ['🥇', '🥈', '🥉'];
   $('#podium').style.gridTemplateColumns = `repeat(${Math.max(1, Math.min(3, rows.length))}, minmax(0, ${rows.length >= 3 ? '1fr' : '280px'}))`;
   $('#podium').style.justifyContent = 'center';
@@ -581,7 +699,7 @@ function renderBoard() {
         <div class="pval">${metric(r)}</div>
         <div class="psub">${metricLabel()}</div>
       </div>`).join('')
-    : `<div class="empty" style="grid-column:1/-1"><b>No scores yet</b>Watch and rate a few movies to start the leaderboard.</div>`;
+    : `<div class="empty" style="grid-column:1/-1"><b>No scores ${boardPeriod === 'all' ? 'yet' : 'for this ' + boardPeriod}</b>${boardPeriod === 'all' ? 'Watch and rate a few movies to start the leaderboard.' : 'Nobody watched and rated a movie in this period.'}</div>`;
 
   const col = { avg: 2, total: 3, count: 4 }[boardSort];
   $('#boardTable').innerHTML = rows.length ? `
@@ -597,8 +715,16 @@ function renderBoard() {
       </tr>`).join('')}</tbody>` : '<tbody><tr><td class="muted">Nobody on the board yet.</td></tr></tbody>';
 
   $('#chartTitle').textContent = { avg: 'Average rating by recommender', total: 'Total points by recommender', count: 'Movies watched by recommender' }[boardSort];
-  renderCharts(rows);
+  renderCharts(rows, range);
 }
+$('#boardPeriod').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  boardPeriod = b.dataset.period; periodOffset = 0;
+  $$('#boardPeriod button').forEach(x => x.classList.toggle('active', x === b));
+  renderBoard();
+});
+$('#periodPrev').addEventListener('click', () => { periodOffset--; renderBoard(); });
+$('#periodNext').addEventListener('click', () => { if (periodOffset < 0) { periodOffset++; renderBoard(); } });
 $('#boardSort').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   boardSort = b.dataset.sort;
@@ -606,7 +732,7 @@ $('#boardSort').addEventListener('click', e => {
   renderBoard();
 });
 
-function renderCharts(rows) {
+function renderCharts(rows, range) {
   if (!window.Chart) return;
   Chart.defaults.color = '#9a96a3';
   Chart.defaults.font.family = 'Outfit, sans-serif';
@@ -625,7 +751,7 @@ function renderCharts(rows) {
     }
   });
 
-  const hist = watched().slice().reverse().filter(m => avgOf(m) != null);
+  const hist = watched().slice().reverse().filter(m => avgOf(m) != null && inRange(m, range));
   charts.line?.destroy();
   charts.line = new Chart($('#timelineChart'), {
     type: 'bar',
@@ -641,20 +767,137 @@ function renderCharts(rows) {
   });
 }
 
+/* ---------- Trophies (automatic) ---------- */
+function winnerOf(range) {
+  const rows = computeBoard(range).filter(r => r.avg != null);
+  rows.sort((a, b) => b.avg - a.avg || b.ratings - a.ratings || b.count - a.count);
+  return rows[0] || null;
+}
+function allTrophies() {
+  const rated = watched().filter(m => avgOf(m) != null && m.watchedAt);
+  if (!rated.length) return [];
+  const first = Math.min(...rated.map(m => m.watchedAt));
+  const now = Date.now();
+  const out = [];
+  ['week', 'month', 'year'].forEach(type => {
+    for (let off = 0; off > -600; off--) {
+      const r = periodRange(type, off);
+      if (r.end <= first) break;
+      if (r.end > now) continue;            // not finished yet
+      const w = winnerOf(r);
+      if (w) out.push({ type, range: r, w });
+    }
+  });
+  return out.sort((a, b) => b.range.end - a.range.end || ['year', 'month', 'week'].indexOf(a.type) - ['year', 'month', 'week'].indexOf(b.type));
+}
+const CUPS = { week: '🏅', month: '🏆', year: '👑' };
+const KIND = { week: 'Best taste of the week', month: 'Best taste of the month', year: 'Best taste of the year' };
+function renderTrophies() {
+  const all = allTrophies();
+  $('#champs').innerHTML = ['week', 'month', 'year'].map(type => {
+    const last = all.find(t => t.type === type);
+    const live = winnerOf(periodRange(type, 0));
+    const leading = live ? `<div class="leading">${avatar(live.p.id)} <span><b>${esc(live.p.name)}</b> is leading ${type === 'week' ? 'this week' : type === 'month' ? 'this month' : 'this year'} · ${fmt(live.avg)}</span></div>` : `<div class="leading">No rated movies ${type === 'week' ? 'this week' : type === 'month' ? 'this month' : 'this year'} yet</div>`;
+    if (!last) return `<div class="champ empty-champ"><div class="kind">${KIND[type]}</div><div class="cup">${CUPS[type]}</div><div class="cname muted">Not awarded yet</div><div class="cperiod">Handed out when the ${type} ends</div>${leading}</div>`;
+    return `<div class="champ">
+      <div class="kind">${KIND[type]}</div>
+      <div class="cup">${CUPS[type]}</div>
+      ${avatar(last.w.p.id, 'lg')}
+      <div class="cname">${esc(last.w.p.name)}</div>
+      <div class="cperiod">${esc(last.range.label)}</div>
+      <div class="cval">${fmt(last.w.avg)} avg · ${last.w.count} movie${last.w.count === 1 ? '' : 's'}${last.w.best ? ' · best: ' + esc(last.w.best.m.title) : ''}</div>
+      ${leading}
+    </div>`;
+  }).join('');
+
+  const counts = {};
+  all.forEach(t => { const c = counts[t.w.p.id] ||= { week: 0, month: 0, year: 0 }; c[t.type]++; });
+  const people = state.people.filter(p => counts[p.id])
+    .sort((a, b) => { const A = counts[a.id], B = counts[b.id]; return B.year - A.year || B.month - A.month || B.week - A.week; });
+  $('#cabinet').innerHTML = people.length ? people.map(p => {
+    const c = counts[p.id];
+    return `<div class="cab-row">${avatar(p.id)}<div class="name">${esc(p.name)}</div><div class="cab-count">
+      ${c.year ? `<span class="y">👑 ${c.year}</span>` : ''}${c.month ? `<span>🏆 ${c.month}</span>` : ''}${c.week ? `<span>🏅 ${c.week}</span>` : ''}</div></div>`;
+  }).join('') : `<p class="muted small">Empty for now. The first trophy is handed out when the first week with rated movies ends.</p>`;
+
+  $('#hallOfFame').innerHTML = all.length ? all.map(t => `
+    <div class="hof-row">
+      <div class="ic">${CUPS[t.type]}</div>
+      <div><div class="t">${esc(t.w.p.name)}</div><div class="s">${KIND[t.type].replace('Best taste of the ', 'Best of the ')} · ${esc(t.range.label)}</div></div>
+      <div class="v">${fmt(t.w.avg)}</div>
+    </div>`).join('') : `<p class="muted small">No trophies yet.</p>`;
+}
+
 /* ---------- Crew ---------- */
 function renderCrew() {
   const el = $('#crewList');
   if (!state.people.length) { el.innerHTML = `<p class="muted small">No one yet. Add your friends — anyone who recommends or rates movies.</p>`; return; }
-  el.innerHTML = state.people.map(p => {
+  const n = state.people.length;
+  el.innerHTML = state.people.map((p, i) => {
     const recs = state.movies.filter(m => m.by === p.id).length;
-    return `<div class="crew-row" data-pid="${p.id}">
-      ${avatar(p.id)}
+    return `<div class="crew-row" data-pid="${p.id}" draggable="true">
+      <span class="drag-handle" title="Drag to reorder">⠿</span>
+      <button class="pfp-btn" data-photo title="Change picture">${avatar(p.id)}</button>
       <div class="name"><input value="${esc(p.name)}" data-rename></div>
       <span class="muted small">${recs} pick${recs === 1 ? '' : 's'}</span>
+      ${p.photo ? '<button class="icon-btn" data-unphoto title="Remove picture">✕ pic</button>' : ''}
+      <div class="move-btns"><button data-move="-1" ${i === 0 ? 'disabled' : ''} title="Move up">▲</button><button data-move="1" ${i === n - 1 ? 'disabled' : ''} title="Move down">▼</button></div>
       <button class="btn sm ghost" data-del-person>Remove</button>
     </div>`;
   }).join('');
 }
+function movePerson(id, toIndex) {
+  const from = state.people.findIndex(p => p.id === id);
+  if (from < 0) return;
+  const [p] = state.people.splice(from, 1);
+  state.people.splice(Math.max(0, Math.min(state.people.length, toIndex)), 0, p);
+  save(); renderAll();
+}
+let photoFor = null;
+function resizeImage(file, size = 192) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas'); c.width = c.height = size;
+      const k = Math.max(size / img.width, size / img.height);
+      const w = img.width * k, h = img.height * k;
+      c.getContext('2d').drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+      URL.revokeObjectURL(img.src);
+      res(c.toDataURL('image/jpeg', 0.85));
+    };
+    img.onerror = rej;
+    img.src = URL.createObjectURL(file);
+  });
+}
+$('#photoInput').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  const p = person(photoFor);
+  if (!f || !p) return;
+  try { p.photo = await resizeImage(f); save(); renderAll(); toast(`New picture for ${p.name}`); }
+  catch (err) { toast("Couldn't read that image"); }
+});
+// drag & drop reorder
+let dragId = null;
+$('#crewList').addEventListener('dragstart', e => {
+  const row = e.target.closest('.crew-row'); if (!row || e.target.matches('input')) { e.preventDefault(); return; }
+  dragId = row.dataset.pid; row.classList.add('dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  try { e.dataTransfer.setData('text/plain', dragId); } catch (_) {}
+});
+$('#crewList').addEventListener('dragover', e => {
+  const row = e.target.closest('.crew-row'); if (!row || !dragId) return;
+  e.preventDefault();
+  $$('.crew-row.drop-target').forEach(r => r.classList.remove('drop-target'));
+  if (row.dataset.pid !== dragId) row.classList.add('drop-target');
+});
+$('#crewList').addEventListener('drop', e => {
+  const row = e.target.closest('.crew-row'); if (!row || !dragId) return;
+  e.preventDefault();
+  const to = state.people.findIndex(p => p.id === row.dataset.pid);
+  const id = dragId; dragId = null;
+  if (id !== row.dataset.pid) movePerson(id, to);
+});
+$('#crewList').addEventListener('dragend', () => { dragId = null; $$('.crew-row').forEach(r => r.classList.remove('dragging', 'drop-target')); });
 $('#addPerson').addEventListener('submit', e => {
   e.preventDefault();
   const name = $('#personName').value.trim();
@@ -670,8 +913,14 @@ $('#crewList').addEventListener('change', e => {
   if (v) { p.name = v; save(); renderAll(); } else e.target.value = p.name;
 });
 $('#crewList').addEventListener('click', async e => {
+  const row = e.target.closest('[data-pid]'); if (!row) return;
+  const pid = row.dataset.pid;
+  if (e.target.closest('[data-photo]')) { photoFor = pid; $('#photoInput').click(); return; }
+  if (e.target.closest('[data-unphoto]')) { delete person(pid).photo; save(); renderAll(); return; }
+  const mv = e.target.closest('[data-move]');
+  if (mv) { movePerson(pid, state.people.findIndex(p => p.id === pid) + +mv.dataset.move); return; }
   if (!e.target.matches('[data-del-person]')) return;
-  const p = person(e.target.closest('[data-pid]').dataset.pid);
+  const p = person(pid);
   if (!await confirmBox(`Remove ${p.name}?`, `Their picks stay on the list (as “Nobody”) and their ratings are removed.`, 'Remove')) return;
   state.people = state.people.filter(x => x.id !== p.id);
   state.movies.forEach(m => { if (m.by === p.id) m.by = ''; if (m.ratings) delete m.ratings[p.id]; });
@@ -711,15 +960,14 @@ $('#resetAll').addEventListener('click', async () => {
 });
 
 /* ---------- Render ---------- */
-function renderAll() {
+function renderAll({ keepEntries = false } = {}) {
   // drop skipped ids that are no longer in the pool
   skipped.forEach(id => { if (!pool().some(m => m.id === id)) skipped.delete(id); });
 
   $('#peopleList').innerHTML = state.people.map(p => `<option value="${esc(p.name)}">`).join('');
   $('#poolCount').textContent = pool().length;
-  $('#sPool').textContent = pool().length;
-  $('#sWatched').textContent = watched().length;
-  $('#sPeople').textContent = state.people.length;
+  $('#entryCount').textContent = pool().length;
+  if (!keepEntries && document.activeElement !== entriesEl) entriesEl.value = entriesText();
   if (!$('#qaBy').value) $('#qaBy').value = state.lastBy || '';
 
   const sk = pool().filter(m => skipped.has(m.id));
@@ -736,6 +984,7 @@ function renderAll() {
 
   drawWheel(); renderList(); renderHistory(); renderCrew();
   if ($('#view-board').classList.contains('active')) renderBoard();
+  if ($('#view-trophies').classList.contains('active')) renderTrophies();
 }
 $('#lastWatched').addEventListener('click', e => { const b = e.target.closest('[data-rate-last]'); if (b) openWatch(b.dataset.rateLast, 'rate'); });
 
@@ -743,7 +992,7 @@ window.addEventListener('storage', e => { if (e.key === KEY) { state = load(); r
 document.fonts?.ready.then(drawWheel);
 
 renderAll();
-window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (['wheel', 'list', 'history', 'board', 'crew'].includes(v)) showView(v); });
+window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (['wheel', 'list', 'history', 'board', 'trophies', 'crew'].includes(v)) showView(v); });
 const startView = location.hash.slice(1);
-if (['wheel', 'list', 'history', 'board', 'crew'].includes(startView)) showView(startView);
+if (['wheel', 'list', 'history', 'board', 'trophies', 'crew'].includes(startView)) showView(startView);
 })();
