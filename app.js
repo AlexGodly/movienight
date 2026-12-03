@@ -874,7 +874,7 @@ function gridCard(m, { mode = 'pool' } = {}) {
         <button class="btn sm ghost" data-act="edit">${editable ? 'Edit' : 'Details'}</button>
       </div>
     </div>
-    <div class="gtitle" title="${esc(m.title)}">${esc(m.title)}${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}</div>
+    <div class="gtitle" title="${esc(m.title)}${m.year ? ` (${esc(m.year)})` : ''}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}</div>
     <div class="gsub">${ulink(m.recommended_by, true)}${mode === 'history' ? `<span class="muted small">${dateStr(m.watched_at)}</span>` : (inviteIds(m).length ? `<span class="gdot" title="${esc(inviteIds(m).map(uname).join(', '))} want an invite">${ic('bell')}${inviteIds(m).length}</span>` : '') + (seenIds(m).length ? `<span class="gdot yes" title="Seen by ${esc(seenIds(m).map(uname).join(', '))}">${ic('eye')}${seenIds(m).length}</span>` : '')}</div>
   </div>`;
 }
@@ -897,7 +897,7 @@ function movieRow(m, { mode = 'pool' } = {}) {
     return `<div class="movie" data-id="${esc(m.id)}">
       ${poster(m.poster_url || c?.poster_url, m.title, 'poster sm')}
       <div class="movie-main">
-        <div class="movie-title">${esc(m.title)}${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}</div>
+        <div class="movie-title" title="${esc(m.title)}${m.year ? ` (${esc(m.year)})` : ''}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}</div>
         <div class="movie-sub">${ulink(m.recommended_by, true)}<span class="dot">·</span><span>${dateStr(m.watched_at)}</span>${c ? `<span class="badge series">${ic('library-big')} ${esc(c.name)}</span>` : ''}</div>
         ${chips ? `<div class="rating-chips">${chips}</div>` : ''}
       </div>
@@ -912,7 +912,7 @@ function movieRow(m, { mode = 'pool' } = {}) {
   return `<div class="movie" data-id="${esc(m.id)}">
     ${poster(m.poster_url, m.title, 'poster sm')}
     <div class="movie-main">
-      <div class="movie-title">${esc(m.title)}${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
+      <div class="movie-title" title="${esc(m.title)}${m.year ? ` (${esc(m.year)})` : ''}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
       <div class="movie-sub">${ulink(m.recommended_by, true)}${c ? `<span class="badge series">${ic('library-big')} ${esc(c.name)} · part ${colItems(c.id).indexOf(m) + 1}</span>` : ''}${m.series ? `<span class="badge series">${ic('film')} Series</span>` : ''}${peopleLine(m)}</div>
       ${m.note ? `<div class="movie-note">“${esc(m.note)}”</div>` : ''}
       <div class="mine-row">${mineToggles(m)}</div>
