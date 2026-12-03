@@ -736,3 +736,4 @@ body.is-viewer .entries-hint { display: none; }
 .movie-title .t, .gtitle .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .movie-title .yr, .gtitle .yr { flex-shrink: 0; color: var(--muted); font-weight: 400; font-size: .92em; }
 .movie-title .badge { flex-shrink: 0; }
+.section-title .pill { vertical-align: 1px; margin-left: 6px; background: var(--panel-2); color: var(--muted); }

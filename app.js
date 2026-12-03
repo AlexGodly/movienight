@@ -1263,6 +1263,9 @@ function renderProfile() {
   const onWheel = pool().filter(m => m.recommended_by === u.id);
   const cols = S.collections.filter(c => c.recommended_by === u.id);
   const watchedPicks = watched().filter(m => m.recommended_by === u.id);
+  const seenBefore = S.items.filter(m => seenIds(m).includes(u.id)).sort((a, b) => (a.status === b.status ? a.title.localeCompare(b.title) : a.status === 'pool' ? -1 : 1));
+  const gridMode = local.listView === 'grid';
+  const cards = (list, modeOf) => `<div class="movie-list${gridMode ? ' grid' : ''}">${list.map(m => (gridMode ? gridCard(m, { mode: modeOf(m) }) : movieRow(m, { mode: modeOf(m) }))).join('')}</div>`;
   const canEditProfile = isAdmin() || u.id === S.me.id;
   const critic = givenAvg == null ? '' : givenAvg >= 8 ? 'Generous critic' : givenAvg >= 6.5 ? 'Fair critic' : 'Tough critic';
   el.innerHTML = `
@@ -1298,6 +1301,8 @@ function renderProfile() {
     </div>
     <h3 class="section-title">On the wheel</h3>
     <div class="movie-list">${onWheel.length || cols.length ? onWheel.map(m => movieRow(m)).join('') + cols.map(c => `<div class="movie"><div class="poster sm">${c.poster_url ? img(c.poster_url, 'poster-img') : ''}<span class="poster-fallback">${ic('library-big')}</span></div><div class="movie-main"><div class="movie-title">${ic('library-big')} ${esc(c.name)}</div><div class="movie-sub muted">${colItems(c.id).filter(m => m.status === 'watched').length} of ${colItems(c.id).length} watched</div></div><div class="movie-actions"><a class="btn sm ghost" href="#list">View</a></div></div>`).join('') : '<p class="muted small">Nothing right now.</p>'}</div>
+    <h3 class="section-title">Seen before <span class="pill">${seenBefore.length}</span></h3>
+    ${seenBefore.length ? cards(seenBefore, m => (m.status === 'watched' ? 'history' : 'pool')) : `<p class="muted small">${u.id === S.me.id ? 'Tap “I’ve seen it before” on any movie in the List to show it here.' : 'Nothing marked yet.'}</p>`}
     <h3 class="section-title">Watched picks</h3>
     <div class="movie-list">${watchedPicks.length ? watchedPicks.map(m => movieRow(m, { mode: 'history' })).join('') : '<p class="muted small">None yet.</p>'}</div>`;
   const ch = $('#profileChart');
