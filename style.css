@@ -680,3 +680,38 @@ body.is-viewer .entries-hint { display: none; }
 .movie.gcard { align-items: stretch; }
 .hof-row .hic { display: flex; justify-content: center; color: var(--gold); }
 .hof-row .hic .ic { width: 22px; height: 22px; }
+
+/* ---- Per-person invite / seen ---- */
+.mine { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.mtog { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--sans); padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line-2); background: transparent; color: var(--muted); cursor: pointer; transition: .15s; white-space: nowrap; }
+.mtog:hover { color: var(--text); border-color: rgba(242,196,109,0.5); }
+.mtog.on { background: rgba(242,196,109,0.14); border-color: rgba(242,196,109,0.5); color: var(--gold); }
+.mtog.on.seen { background: rgba(95,212,154,0.12); border-color: rgba(95,212,154,0.45); color: var(--green); }
+.mtog .ic { width: 14px; height: 14px; }
+.mine.big .mtog { font-size: 14px; padding: 9px 16px; }
+.mine.big .mtog .ic { width: 16px; height: 16px; }
+.mine-row { margin-top: 8px; }
+.pl { display: inline-flex; align-items: center; gap: 5px; color: var(--gold); }
+.pl.seen { color: var(--green); }
+.pl > .ic { width: 14px; height: 14px; }
+.stack { display: inline-flex; align-items: center; }
+.stack .avatar { width: 22px; height: 22px; font-size: 9px; margin-left: -6px; box-shadow: 0 0 0 2px #131319; }
+.stack .avatar:first-child { margin-left: 0; }
+.stack .more { font-size: 11px; color: var(--muted); margin-left: 4px; }
+.r-people { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 420px; margin-top: 6px; }
+.rp { display: flex; align-items: center; gap: 10px; text-align: left; font-size: 14px; padding: 10px 12px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); }
+.rp > .ic { color: var(--gold); width: 18px; height: 18px; }
+.rp.seen > .ic { color: var(--green); }
+.rp > span:not(.stack) { flex: 1; }
+.rp b { color: var(--text); font-weight: 600; }
+.r-mine { margin-top: 4px; }
+.gdot { gap: 3px; font-size: 12px; font-weight: 600; align-items: center; }
+.gover .mine { justify-content: center; width: 100%; }
+.gover .mtog { background: rgba(0,0,0,0.55); }
+.gover .mtog.on { background: rgba(242,196,109,0.25); }
+.gover .mtog.on.seen { background: rgba(95,212,154,0.22); }
+.list-tabs { margin: 0 0 20px; width: fit-content; }
+.list-tabs button { display: inline-flex; align-items: center; gap: 8px; padding: 10px 18px; font-size: 14px; }
+.list-tabs .pill { margin: 0; background: var(--panel-2); color: var(--muted); }
+.list-tabs button.active .pill { background: var(--gold); color: #111; }
+.col-grid { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }

@@ -56,7 +56,7 @@ function noteFail(key) { const f = failures.get(key) || { count: 0, at: 0 }; f.c
 /* ---------- generic row writes with undo info ---------- */
 const TABLES = {
   users: { name: 'mn_users', cols: ['id', 'username', 'display_name', 'avatar_url', 'color', 'bio', 'role', 'password_hash', 'blocked', 'sort_order', 'created_at'] },
-  items: { name: 'mn_items', cols: ['id', 'title', 'year', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'series', 'status', 'collection_id', 'position', 'sort_order', 'ratings', 'added_by', 'added_at', 'watched_at'] },
+  items: { name: 'mn_items', cols: ['id', 'title', 'year', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'series', 'status', 'collection_id', 'position', 'sort_order', 'ratings', 'invites', 'seen_by', 'added_by', 'added_at', 'watched_at'] },
   collections: { name: 'mn_collections', cols: ['id', 'name', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'on_wheel', 'sort_order', 'added_by', 'added_at'] },
 };
 const stripSecret = (t, row) => { if (!row || t !== 'users') return row; const { password_hash, ...rest } = row; return rest; };
@@ -75,7 +75,7 @@ async function rawWrite(c, t, id, row) {
   const T = TABLES[t];
   if (row == null) { await c.query(`DELETE FROM ${T.name} WHERE id = $1`, [id]); return; }
   const keys = Object.keys(row).filter(k => T.cols.includes(k));
-  const vals = keys.map(k => (k === 'ratings' ? (row[k] || {}) : row[k]));
+  const vals = keys.map(k => (k === 'ratings' || k === 'invites' || k === 'seen_by' ? (row[k] || {}) : row[k]));
   const updates = keys.filter(k => k !== 'id').map(k => `${k} = EXCLUDED.${k}`);
   await c.query(
     `INSERT INTO ${T.name} (${keys.join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')})
@@ -258,6 +258,24 @@ const ACTIONS = {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
     await t.set('items', item.id, { ratings: cleanRatings(p.ratings) });
     return { summary: `updated ratings for “${item.title}”` };
+  },
+  async 'item.invite'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
+    const invites = { ...(item.invites || {}) };
+    if (p.want) invites[u.id] = true; else delete invites[u.id];
+    const patch = { invites };
+    if (item.recommended_by === u.id) patch.notify = !!p.want; // keep the recommender's flag in sync
+    await t.set('items', item.id, patch);
+    return { summary: p.want ? `wants to be invited to “${item.title}”` : `doesn’t need an invite to “${item.title}”` };
+  },
+  async 'item.seen'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
+    const seen_by = { ...(item.seen_by || {}) };
+    if (p.seen) seen_by[u.id] = true; else delete seen_by[u.id];
+    const patch = { seen_by };
+    if (item.recommended_by === u.id) patch.rec_seen = !!p.seen;
+    await t.set('items', item.id, patch);
+    return { summary: p.seen ? `has already seen “${item.title}”` : `hasn’t seen “${item.title}”` };
   },
   async 'item.unwatch'(t, u, p) {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
@@ -535,7 +553,7 @@ async function route(req) {
   if (path === '/act' && req.method === 'POST') {
     const fn = ACTIONS[body.op];
     if (!fn) fail(400, 'Unknown action');
-    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
+    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && body.op !== 'item.invite' && body.op !== 'item.seen') fail(403, 'You have view-only access — ask an admin if you want to make changes');
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});

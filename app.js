@@ -20,7 +20,7 @@ const ts = d => (d ? Date.parse(d) : 0);
 /* ---------- state ---------- */
 let S = { version: 0, users: [], items: [], collections: [], log: [], me: null };
 let token = lsGet(TOKEN_KEY);
-let local = { sound: true, confetti: true, ignoreSelf: false, listView: 'list', spinMode: 'wheel', ...(safeJSON(lsGet(LOCAL_KEY)) || {}) };
+let local = { sound: true, confetti: true, ignoreSelf: false, listView: 'list', spinMode: 'wheel', listTab: 'movies', ...(safeJSON(lsGet(LOCAL_KEY)) || {}) };
 let skipped = new Set();
 let currentPick = null;
 let spinning = false;
@@ -260,6 +260,41 @@ function badges(m, { compact = false, interactive = false } = {}) {
   if (m.series) out.push(`<span class="badge series" ${tog('series')}>${ic('film')} Series</span>`);
   return out.join('');
 }
+// who wants an invite / has seen it (the recommender's own flags count too)
+function inviteIds(m) {
+  const out = m.notify && m.recommended_by ? [m.recommended_by] : [];
+  for (const k of Object.keys(m.invites || {})) if (k !== m.recommended_by && user(k)) out.push(k);
+  return out;
+}
+function seenIds(m) {
+  const out = m.rec_seen && m.recommended_by ? [m.recommended_by] : [];
+  for (const k of Object.keys(m.seen_by || {})) if (k !== m.recommended_by && user(k)) out.push(k);
+  return out;
+}
+const meIn = (ids) => ids.includes(S.me?.id);
+function stack(ids, max = 4) {
+  if (!ids.length) return '';
+  const names = ids.map(uname).join(', ');
+  return `<span class="stack" title="${esc(names)}">${ids.slice(0, max).map(id => avatar(id)).join('')}${ids.length > max ? `<span class="more">+${ids.length - max}</span>` : ''}</span>`;
+}
+function mineToggles(m, { big = false } = {}) {
+  const inv = meIn(inviteIds(m)), seen = meIn(seenIds(m));
+  return `<span class="mine${big ? ' big' : ''}">
+    <button class="mtog${inv ? ' on' : ''}" data-mine="invite" title="${inv ? "You'll be invited — click to undo" : 'Invite me to the watch party for this one'}">${ic(inv ? 'bell' : 'bell-off')}<span>${inv ? "I'm in" : 'Invite me'}</span></button>
+    <button class="mtog${seen ? ' on seen' : ''}" data-mine="seen" title="${seen ? 'You marked it as seen — click to undo' : 'Mark that you already saw it'}">${ic(seen ? 'check' : 'eye')}<span>${seen ? 'Seen it' : "I've seen it"}</span></button>
+  </span>`;
+}
+function peopleLine(m) {
+  const inv = inviteIds(m), seen = seenIds(m);
+  return `${inv.length ? `<span class="pl" title="Wants an invite">${ic('bell')}${stack(inv)}</span>` : ''}${seen.length ? `<span class="pl seen" title="Already seen it">${ic('eye')}${stack(seen)}</span>` : ''}`;
+}
+async function toggleMine(id, kind) {
+  const m = S.items.find(x => x.id === id); if (!m) return;
+  try {
+    if (kind === 'invite') { const on = !meIn(inviteIds(m)); await act('item.invite', { id, want: on }); toast(on ? `You'll be invited to “${m.title}”` : `No invite for “${m.title}”`); }
+    else { const on = !meIn(seenIds(m)); await act('item.seen', { id, seen: on }); toast(on ? `Marked “${m.title}” as seen` : `Unmarked “${m.title}”`); }
+  } catch (e) {}
+}
 function fillUserSelect(sel, value, { none = false } = {}) {
   const v = value ?? sel.value;
   sel.innerHTML = (none ? '<option value="">Nobody</option>' : '') + S.users.map(u => `<option value="${esc(u.id)}">${esc(u.display_name)}${u.id === S.me?.id ? ' (me)' : ''}</option>`).join('');
@@ -480,6 +515,20 @@ $('#modeToggle').addEventListener('click', e => {
 window.addEventListener('resize', () => { if (local.spinMode === 'reel' && !spinning && view === 'wheel') renderReelIdle(); });
 canvas.addEventListener('click', spin);
 
+function renderResultMeta() {
+  const m = S.items.find(x => x.id === currentPick?.item.id); if (!m) return;
+  const inv = inviteIds(m), seen = seenIds(m);
+  const names = ids => ids.map(id => esc(uname(id))).join(', ');
+  $('#rMeta').innerHTML = (m.recommended_by
+    ? `<div class="by">${avatar(m.recommended_by)} <span>Recommended by ${ulink(m.recommended_by)}</span></div>`
+    : `<div class="by muted">No one claimed this one</div>`)
+    + `<div class="r-people">
+        <div class="rp">${ic('bell')}<span>${inv.length ? `<b>Invite:</b> ${names(inv)}` : 'Nobody asked for an invite yet'}</span>${stack(inv, 6)}</div>
+        <div class="rp seen">${ic('eye')}<span>${seen.length ? `<b>Already seen it:</b> ${names(seen)}` : 'Nobody has seen it yet'}</span>${stack(seen, 6)}</div>
+      </div>`
+    + `<div class="r-mine">${mineToggles(m, { big: true })}</div>`
+    + (m.note ? `<p class="result-note">“${esc(m.note)}”</p>` : '');
+}
 function showResult(e) {
   // re-resolve against the latest data
   const m = S.items.find(x => x.id === e.item.id);
@@ -496,10 +545,7 @@ function showResult(e) {
   $('#rPoster').innerHTML = posterUrl ? img(posterUrl, 'poster-img', m.title) : '';
   $('#rPoster').classList.toggle('hidden', !posterUrl);
   $('#m-result .modal-card').classList.toggle('has-poster', !!posterUrl);
-  $('#rMeta').innerHTML = (m.recommended_by
-    ? `<div class="by">${avatar(m.recommended_by)} <span>Recommended by ${ulink(m.recommended_by)}</span></div><div class="badges">${badges(m)}</div>`
-    : `<div class="by muted">No one claimed this one</div>${m.series ? `<div class="badges">${badges(m)}</div>` : ''}`)
-    + (m.note ? `<p class="result-note">“${esc(m.note)}”</p>` : '');
+  renderResultMeta();
   $('#rReroll').disabled = wheelEntries().length < 2;
   openModal('result');
   if (local.confetti && window.confetti) confetti({ particleCount: 120, spread: 80, origin: { y: 0.35 }, colors: ['#f2c46d', '#ffffff', '#ff7a8a', '#7cc7ff'], zIndex: 200 });
@@ -510,14 +556,15 @@ $('#rReroll').addEventListener('click', () => {
 });
 $('#rWatch').addEventListener('click', () => { if (!currentPick) return; closeModal('result'); openWatch(currentPick.item.id, 'watch'); });
 $('#rCopy').addEventListener('click', async () => {
-  const m = currentPick?.item; if (!m) return;
+  const m = S.items.find(x => x.id === currentPick?.item.id); if (!m) return;
   const who = m.recommended_by ? uname(m.recommended_by) : '';
   const c = m.collection_id ? col(m.collection_id) : null;
   let txt = `🎬 Movie night! We're watching ${m.title}${m.year ? ` (${m.year})` : ''}`;
   if (c) txt += ` from the ${c.name} collection`;
   if (who) txt += ` — recommended by ${who}`;
   txt += '.';
-  if (who && m.notify) txt += ` ${who}, you're invited! 🍿`;
+  const inv = inviteIds(m).map(uname);
+  if (inv.length) txt += ` ${inv.join(', ')} — you're invited! 🍿`;
   try { await navigator.clipboard.writeText(txt); toast('Invite copied — paste it in your group chat'); } catch (e) { toast(txt); }
 });
 $('#clearSkipped').addEventListener('click', () => { skipped.clear(); renderAll(); });
@@ -742,6 +789,7 @@ $('#colForm').addEventListener('submit', async e => {
       id: editColId, name: $('#cName').value, poster_url: $('#cPoster').value, note: $('#cNote').value, recommended_by: $('#cBy').value,
       on_wheel: $('#cOnWheel').checked, rec_seen: $('#cSeen').checked, notify: $('#cNotify').checked, movies,
     });
+    if (!editColId) { local.listTab = 'collections'; saveLocal(); }
     closeModal('collection'); toast(editColId ? 'Collection saved' : 'Collection created');
   } catch (e) {}
 });
@@ -764,12 +812,12 @@ function gridCard(m, { mode = 'pool' } = {}) {
       <div class="gover">
         ${mode === 'history'
           ? (isViewer() ? '' : `<button class="btn sm gold" data-act="rate">${a == null ? 'Rate' : 'Edit ratings'}</button>`)
-          : (isViewer() ? '' : '<button class="btn sm gold" data-act="watch">' + ic('popcorn') + ' Watch</button>')}
+          : (isViewer() ? '' : '<button class="btn sm gold" data-act="watch">' + ic('popcorn') + ' Watch</button>') + mineToggles(m)}
         <button class="btn sm ghost" data-act="edit">${editable ? 'Edit' : 'Details'}</button>
       </div>
     </div>
     <div class="gtitle" title="${esc(m.title)}">${esc(m.title)}${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}</div>
-    <div class="gsub">${ulink(m.recommended_by, true)}${mode === 'history' ? `<span class="muted small">${dateStr(m.watched_at)}</span>` : (m.rec_seen ? '<span class="gdot yes" title="Has seen it">' + ic('check') + '</span>' : '') + (m.notify ? '<span class="gdot" title="Invite to watch party">' + ic('bell') + '</span>' : '')}</div>
+    <div class="gsub">${ulink(m.recommended_by, true)}${mode === 'history' ? `<span class="muted small">${dateStr(m.watched_at)}</span>` : (inviteIds(m).length ? `<span class="gdot" title="${esc(inviteIds(m).map(uname).join(', '))} want an invite">${ic('bell')}${inviteIds(m).length}</span>` : '') + (seenIds(m).length ? `<span class="gdot yes" title="Seen by ${esc(seenIds(m).map(uname).join(', '))}">${ic('eye')}${seenIds(m).length}</span>` : '')}</div>
   </div>`;
 }
 function renderMovies(el, list, mode) {
@@ -807,8 +855,9 @@ function movieRow(m, { mode = 'pool' } = {}) {
     ${poster(m.poster_url, m.title, 'poster sm')}
     <div class="movie-main">
       <div class="movie-title">${esc(m.title)}${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
-      <div class="movie-sub">${ulink(m.recommended_by, true)}${c ? `<span class="badge series">${ic('library-big')} ${esc(c.name)} · part ${colItems(c.id).indexOf(m) + 1}</span>` : ''}${badges(m, { compact: true, interactive: true })}</div>
+      <div class="movie-sub">${ulink(m.recommended_by, true)}${c ? `<span class="badge series">${ic('library-big')} ${esc(c.name)} · part ${colItems(c.id).indexOf(m) + 1}</span>` : ''}${m.series ? `<span class="badge series">${ic('film')} Series</span>` : ''}${peopleLine(m)}</div>
       ${m.note ? `<div class="movie-note">“${esc(m.note)}”</div>` : ''}
+      <div class="mine-row">${mineToggles(m)}</div>
     </div>
     <div class="movie-actions">
       ${isViewer() ? '' : '<button class="btn sm" data-act="watch">' + ic('popcorn') + ' Watch</button>'}
@@ -821,7 +870,15 @@ function renderList() {
   const match = m => !q || m.title.toLowerCase().includes(q) || uname(m.recommended_by).toLowerCase().includes(q);
   // collections
   const cols = S.collections.filter(c => !q || c.name.toLowerCase().includes(q) || colItems(c.id).some(match));
-  $('#colSection').innerHTML = cols.length ? `<h3 class="section-title">Collections</h3><div class="col-grid">${cols.map(c => {
+  const tab = local.listTab === 'collections' ? 'collections' : 'movies';
+  $$('#listTabs [data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  $('#tabCols').textContent = S.collections.length;
+  $('#colSection').classList.toggle('hidden', tab !== 'collections');
+  $('#movieList').classList.toggle('hidden', tab !== 'movies');
+  $('#colSection').innerHTML = !S.collections.length
+    ? `<div class="empty"><b>No collections yet</b>Group a series in order — the wheel always plays the next one.${isViewer() ? '' : `<div class="row-actions center"><button class="btn gold" data-open="collection">${ic('library-big')} New collection</button></div>`}</div>`
+    : !cols.length ? `<div class="empty"><b>No matches</b>Try another search.</div>`
+    : `<div class="col-grid">${cols.map(c => {
     const list = colItems(c.id), done = list.filter(m => m.status === 'watched').length, next = nextOf(c.id);
     return `<div class="col-card" data-col="${esc(c.id)}">
       <div class="col-top">
@@ -844,12 +901,12 @@ function renderList() {
           <span class="cm-s">${st === 'done' ? `${ic('check')} ${a != null ? fmt(a) : 'watched'}` : st === 'next' ? ic('play') + ' Next up' : 'Upcoming'}</span></li>`;
       }).join('')}</ol>
     </div>`;
-  }).join('')}</div>` : '';
+  }).join('')}</div>`;
   const colOrder = id => S.collections.findIndex(c => c.id === id);
   const all = [...pool(), ...S.items.filter(m => m.status === 'pool' && m.collection_id && col(m.collection_id))
     .sort((a, b) => colOrder(a.collection_id) - colOrder(b.collection_id) || (a.position ?? 0) - (b.position ?? 0))];
   const items = all.filter(match);
-  $('#moviesTitle').classList.toggle('hidden', !S.collections.length);
+  $('#tabMovies').textContent = all.length;
   const el = $('#movieList');
   syncViewToggles();
   el.classList.remove('grid');
@@ -858,6 +915,7 @@ function renderList() {
   else renderMovies(el, items, 'pool');
 }
 $('#listSearch').addEventListener('input', renderList);
+$('#listTabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (!b) return; local.listTab = b.dataset.tab; saveLocal(); renderList(); });
 function renderHistory() {
   const q = $('#histSearch').value.trim().toLowerCase();
   const items = watched().filter(m => !q || m.title.toLowerCase().includes(q) || uname(m.recommended_by).toLowerCase().includes(q));
@@ -887,6 +945,13 @@ document.addEventListener('click', async e => {
     return;
   }
   if (!e.target.closest('.me-menu')) $('#meDrop').classList.remove('open');
+  const mine = e.target.closest('[data-mine]');
+  if (mine) {
+    const row = mine.closest('.movie');
+    const id = row ? row.dataset.id : currentPick?.item.id;
+    if (id) toggleMine(id, mine.dataset.mine).then(() => { if (!row && $('#m-result').classList.contains('open')) renderResultMeta(); });
+    return;
+  }
   const tog = e.target.closest('.movie [data-toggle]');
   if (tog) {
     const m = S.items.find(x => x.id === tog.closest('.movie').dataset.id);
@@ -1339,6 +1404,7 @@ function renderView() {
 }
 function renderAll() {
   if (!S.me) return;
+  if ($('#m-result').classList.contains('open') && currentPick) renderResultMeta();
   renderHeader();
   renderView();
 }
