@@ -14,5 +14,11 @@ A spin-the-wheel movie picker for watching movies with friends.
 - **Best Taste Awards**: automatic weekly 🏅, monthly 🏆 and yearly 👑 trophies for the best recommender, with a trophy cabinet and hall of fame
 - **Crew** with profile pictures and drag-to-reorder
 - **Copy invite** button to paste the pick into your group chat
+- **Accounts**: members log in with a username given by an admin; admins log in with username + password. Logins are remembered until you sign out
+- **Profiles** for everyone with picture, picks, trophies and charts
+- **Posters**, notes and years on movies (paste an image link)
+- **Collections**: an ordered set of movies that lands on the wheel as one slice and always plays the next one
+- **Activity log** with undo / redo for any change
+- **Cloud sync**: everything is stored in Neon (Postgres) and updates live for everyone
 
-Data is saved in your browser. Use **Crew → Download backup / Load backup** to share the list between friends or devices.
+The backend (in `backend/`) runs as a Neon Function next to the database.

@@ -1,74 +1,185 @@
-/* Movie Night — wheel picker, ratings & leaderboard. All data lives in localStorage. */
+/* Movie Night — cloud edition. Data lives in Neon, served by the movienight function. */
 (() => {
 'use strict';
 
-const KEY = 'movienight.v1';
+const API = (window.MN_API || 'https://br-falling-heart-bdhytc5p-movienight.compute.c-8.us-east-2.aws.neon.tech').replace(/\/$/, '');
+const TOKEN_KEY = 'mn.token';
+const LOCAL_KEY = 'mn.local';
+const LEGACY_KEY = 'movienight.v1';
 const COLORS = ['#f2c46d','#ff7a8a','#7cc7ff','#a98bff','#5fd49a','#ff9f5a','#f78fe0','#6ee7e0','#d4e157','#ffb3a7','#9fb4ff','#c7a17a'];
 const WHEEL_COLORS = ['#f2c46d','#e0675f','#3f7fd9','#8a5cf6','#2fb67c','#e88a3a','#d65db1','#2bb3ad','#b8c23a','#c9506b','#5a6ee0','#b68654'];
+const VIEWS = ['wheel', 'list', 'history', 'board', 'trophies', 'crew', 'log', 'profile'];
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const fmt = n => (Math.round(n * 10) / 10).toFixed(1).replace(/\.0$/, '');
-const initials = n => (n || '?').trim().split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase();
+const initials = n => (n || '?').trim().split(/\s+/).map(w => [...w][0]).slice(0, 2).join('').toUpperCase();
+const ts = d => (d ? Date.parse(d) : 0);
 
-/* ---------- State ---------- */
-let state = load();
-let skipped = new Set();       // skipped this round (not saved)
+/* ---------- state ---------- */
+let S = { version: 0, users: [], items: [], collections: [], log: [], me: null };
+let token = lsGet(TOKEN_KEY);
+let local = { sound: true, confetti: true, ignoreSelf: false, ...(safeJSON(lsGet(LOCAL_KEY)) || {}) };
+let skipped = new Set();
 let currentPick = null;
 let spinning = false;
 let rotation = 0;
-let boardSort = 'avg';
-let boardPeriod = 'week';
-let periodOffset = 0;
+let boardSort = 'avg', boardPeriod = 'week', periodOffset = 0;
 let charts = {};
+let view = 'wheel', profileId = null;
 
-function blank() {
-  return { movies: [], people: [], settings: { sound: true, confetti: true, ignoreSelf: false }, lastBy: '' };
-}
-function load() {
+function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function lsSet(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
+function safeJSON(s) { try { return JSON.parse(s); } catch (e) { return null; } }
+function saveLocal() { lsSet(LOCAL_KEY, JSON.stringify(local)); }
+
+/* ---------- API ---------- */
+class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
+async function api(path, body) {
+  let r;
   try {
-    const d = JSON.parse(localStorage.getItem(KEY));
-    if (d && Array.isArray(d.movies)) return { ...blank(), ...d, settings: { ...blank().settings, ...(d.settings || {}) } };
-  } catch (e) {}
-  return blank();
+    r = await fetch(API + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) { setSync('off'); throw new ApiError("Can't reach the server — check your internet", 0); }
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && data.error === 'signed_out') { signedOut(); throw new ApiError('Signed out', 401); }
+  if (!r.ok) throw new ApiError(data.error || 'Something went wrong', r.status);
+  setSync('ok');
+  return data;
 }
-function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { toast('Could not save — storage is full or blocked'); }
+function applyState(d) {
+  if (!d || d.unchanged) { if (d?.me) S.me = d.me; return false; }
+  for (const k of ['version', 'users', 'items', 'collections', 'log', 'me']) if (k in d) S[k] = d[k];
+  return true;
+}
+let busy = 0;
+async function act(op, payload = {}, { quiet = false } = {}) {
+  busy++; setSync('busy');
+  try {
+    const d = await api('/act', { op, payload });
+    applyState(d); renderAll();
+    return d;
+  } catch (e) {
+    if (!quiet && e.status !== 401) toast(e.message, 'err');
+    throw e;
+  } finally { busy--; if (!busy) setSync('ok'); }
+}
+let pollTimer = null, polling = false;
+async function poll() {
+  if (!token || polling || busy) return;
+  polling = true;
+  try { const d = await api('/state?v=' + S.version); if (applyState(d)) renderAll(); }
+  catch (e) {}
+  finally { polling = false; }
+}
+function startPolling() {
+  clearInterval(pollTimer);
+  pollTimer = setInterval(() => { if (document.visibilityState === 'visible') poll(); }, 4000);
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') poll(); });
+window.addEventListener('focus', poll);
+function setSync(s) {
+  const el = $('#sync'); if (!el) return;
+  el.className = 'sync ' + s;
+  el.title = { ok: 'Synced with the cloud', busy: 'Saving…', off: 'Offline — will retry' }[s] || '';
 }
 
-const pool = () => state.movies.filter(m => m.status === 'pool');
-const wheelItems = () => pool().filter(m => !skipped.has(m.id));
-const watched = () => state.movies.filter(m => m.status === 'watched').sort((a, b) => (b.watchedAt || 0) - (a.watchedAt || 0));
-const person = id => state.people.find(p => p.id === id);
-const personName = id => person(id)?.name || 'Nobody';
-
-function personByName(name, create = true) {
-  name = (name || '').trim();
-  if (!name) return null;
-  let p = state.people.find(x => x.name.toLowerCase() === name.toLowerCase());
-  if (!p && create) {
-    p = { id: uid(), name, color: COLORS[state.people.length % COLORS.length] };
-    state.people.push(p);
+/* ---------- auth ---------- */
+async function boot() {
+  showAuth('loading');
+  if (token) {
+    try { const d = await api('/state'); applyState(d); enterApp(); return; }
+    catch (e) { if (e.status !== 401) { showAuth('login'); $('#loginErr').textContent = e.message; return; } }
   }
-  return p;
+  try {
+    const st = await api('/status');
+    showAuth(st.needs_setup ? 'setup' : 'login');
+  } catch (e) { showAuth('login'); $('#loginErr').textContent = e.message; }
+}
+function showAuth(mode) {
+  $('#auth').classList.remove('hidden');
+  $('#app').classList.add('hidden');
+  $('#authLoading').classList.toggle('hidden', mode !== 'loading');
+  $('#loginForm').classList.toggle('hidden', mode !== 'login');
+  $('#setupForm').classList.toggle('hidden', mode !== 'setup');
+  if (mode === 'login') setTimeout(() => $('#loginUser').focus(), 50);
+}
+function signedOut() {
+  token = null; lsSet(TOKEN_KEY, null); clearInterval(pollTimer);
+  S = { version: 0, users: [], items: [], collections: [], log: [], me: null };
+  $('#pwWrap').classList.add('hidden'); $('#loginPass').value = '';
+  showAuth('login');
+}
+$('#loginForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const btn = $('#loginBtn'); btn.disabled = true; $('#loginErr').textContent = '';
+  try {
+    const body = { username: $('#loginUser').value };
+    if (!$('#pwWrap').classList.contains('hidden')) body.password = $('#loginPass').value;
+    const d = await api('/login', body);
+    if (d.needs_password) { $('#pwWrap').classList.remove('hidden'); $('#loginPass').focus(); return; }
+    token = d.token; lsSet(TOKEN_KEY, token);
+    applyState(await api('/state'));
+    enterApp();
+    toast(`Welcome, ${S.me.display_name}! 🍿`);
+  } catch (err) { $('#loginErr').textContent = err.message; }
+  finally { btn.disabled = false; }
+});
+$('#loginUser').addEventListener('input', () => { $('#pwWrap').classList.add('hidden'); $('#loginErr').textContent = ''; });
+$('#setupForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('#setupErr').textContent = '';
+  if ($('#setupPass').value !== $('#setupPass2').value) { $('#setupErr').textContent = "The passwords don't match"; return; }
+  try {
+    const d = await api('/setup', { username: $('#setupUser').value, display_name: $('#setupName').value, password: $('#setupPass').value });
+    token = d.token; lsSet(TOKEN_KEY, token);
+    applyState(await api('/state'));
+    enterApp();
+    toast('All set! Add your crew in the Crew tab 🎬');
+  } catch (err) { $('#setupErr').textContent = err.message; }
+});
+$('#signOut').addEventListener('click', async () => {
+  try { await api('/logout', {}); } catch (e) {}
+  signedOut();
+});
+function enterApp() {
+  $('#auth').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  startPolling();
+  route();
+  renderAll();
 }
 
-function addMovie({ title, byName, seen = false, notify = true, series = false }) {
-  title = (title || '').trim();
-  if (!title) return null;
-  const p = personByName(byName);
-  const m = { id: uid(), title, by: p ? p.id : '', byWatched: !!seen, notify: !!notify, series: !!series, status: 'pool', addedAt: Date.now(), watchedAt: null, ratings: {} };
-  state.movies.push(m);
-  return m;
+/* ---------- lookups ---------- */
+const isAdmin = () => S.me?.role === 'admin';
+const user = id => S.users.find(u => u.id === id);
+const uname = id => user(id)?.display_name || (id ? 'Former member' : 'Nobody');
+const pool = () => S.items.filter(m => m.status === 'pool' && !m.collection_id);
+const watched = () => S.items.filter(m => m.status === 'watched').sort((a, b) => ts(b.watched_at) - ts(a.watched_at));
+const colItems = cid => S.items.filter(m => m.collection_id === cid).sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+const nextOf = cid => colItems(cid).find(m => m.status === 'pool');
+const col = id => S.collections.find(c => c.id === id);
+const canEdit = x => isAdmin() || x.added_by === S.me?.id || x.recommended_by === S.me?.id;
+const userColor = id => user(id)?.color || '#55535c';
+let wheelEntriesOverride = null;
+function wheelEntries() {
+  if (wheelEntriesOverride) return wheelEntriesOverride;
+  const out = pool().map(m => ({ kind: 'item', id: m.id, label: m.title, item: m }));
+  for (const c of S.collections) {
+    if (!c.on_wheel) continue;
+    const n = nextOf(c.id);
+    if (n) out.push({ kind: 'col', id: 'c:' + c.id, label: '📚 ' + c.name, item: n, col: c });
+  }
+  return out.filter(e => !skipped.has(e.id));
 }
-
 function avgOf(m, excludeId = null) {
   const vals = Object.entries(m.ratings || {}).filter(([k, v]) => v > 0 && k !== excludeId).map(([, v]) => v);
   return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
 }
-
 function nextTitle(t) {
   const romans = ['I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII'];
   let m = t.match(/^(.*\s)(I{1,3}|IV|V|VI{0,3}|IX|X|XI{0,2})\s*$/);
@@ -77,143 +188,158 @@ function nextTitle(t) {
   if (m && +m[2] < 100) return m[1] + (+m[2] + 1);
   return /\d/.test(t) ? `${t} Part 2` : `${t} 2`;
 }
+function ago(d) {
+  const s = Math.max(1, (Date.now() - ts(d)) / 1000);
+  if (s < 60) return 'just now';
+  const units = [[60, 'min'], [24, 'h'], [7, 'd'], [4.35, 'w'], [12, 'mo'], [Infinity, 'y']];
+  let v = s / 60;
+  for (const [k, u] of units) { if (v < k) return `${Math.floor(v)}${u === 'min' ? ' min' : u} ago`; v /= k; }
+  return '';
+}
+const dateStr = d => new Date(ts(d)).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 
 /* ---------- UI helpers ---------- */
-function toast(msg) {
+function toast(msg, kind = '') {
   const t = $('#toast');
-  t.textContent = msg;
-  t.classList.add('show');
+  t.textContent = msg; t.className = 'toast show ' + kind;
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.remove('show'), 2200);
+  toast._t = setTimeout(() => t.classList.remove('show'), kind === 'err' ? 4200 : 2400);
 }
 function openModal(id) { $('#m-' + id).classList.add('open'); }
 function closeModal(id) { $('#m-' + id).classList.remove('open'); }
-function closeAll() { $$('.modal.open').forEach(m => m.classList.remove('open')); }
-function confirmBox(title, text, okLabel = 'Yes') {
+function closeAll() { $$('.modal.open').forEach(m => m.id !== 'm-confirm' && m.classList.remove('open')); }
+function confirmBox(title, text, okLabel = 'Yes', danger = true) {
   return new Promise(res => {
-    $('#cTitle').textContent = title;
-    $('#cText').textContent = text;
-    $('#cOk').textContent = okLabel;
+    $('#cfTitle').textContent = title; $('#cfText').textContent = text;
+    const ok = $('#cfOk'); ok.textContent = okLabel; ok.className = 'btn ' + (danger ? 'danger' : 'gold');
     openModal('confirm');
-    const ok = () => { cleanup(); closeModal('confirm'); res(true); };
-    const cancel = () => { cleanup(); res(false); };
     const modal = $('#m-confirm');
-    const onClose = e => { if (e.target.matches('[data-close]') || e.target === modal) cancel(); };
-    function cleanup() { $('#cOk').removeEventListener('click', ok); modal.removeEventListener('click', onClose); }
-    $('#cOk').addEventListener('click', ok);
-    modal.addEventListener('click', onClose);
+    const done = v => { ok.removeEventListener('click', onOk); modal.removeEventListener('click', onClose); closeModal('confirm'); res(v); };
+    const onOk = () => done(true);
+    const onClose = e => { if (e.target.matches('[data-close]') || e.target === modal) done(false); };
+    ok.addEventListener('click', onOk); modal.addEventListener('click', onClose);
   });
 }
-function avatar(id, cls = '') {
-  const p = person(id);
-  const color = p ? p.color : '#55535c';
-  if (p && p.photo) return `<span class="avatar photo ${cls}" style="background:${color} url('${p.photo}')" title="${esc(p.name)}"></span>`;
-  return `<span class="avatar ${cls}" style="background:${color}" title="${esc(p ? p.name : 'Nobody')}">${esc(p ? initials(p.name) : '?')}</span>`;
+function img(url, cls, alt = '') {
+  return `<img class="${cls}" src="${esc(url)}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('broken')">`;
 }
-function badges(m, { compact = false } = {}) {
-  const name = esc(personName(m.by));
+function avatar(id, cls = '') {
+  const u = user(id);
+  const color = u?.color || '#55535c';
+  const name = u ? u.display_name : uname(id);
+  const inner = u?.avatar_url ? img(u.avatar_url, 'av-img', name) : '';
+  return `<span class="avatar ${cls}" style="--c:${esc(color)}" title="${esc(name)}"><b>${esc(u ? initials(u.display_name) : '?')}</b>${inner}</span>`;
+}
+function ulink(id, withAvatar = false) {
+  if (!id || !user(id)) return `<span class="ulink none">${withAvatar ? avatar(id) : ''}${esc(uname(id))}</span>`;
+  return `<a class="ulink" href="#profile/${esc(id)}">${withAvatar ? avatar(id) : ''}<span>${esc(uname(id))}</span></a>`;
+}
+function poster(url, title, cls = 'poster') {
+  return `<div class="${cls}">${url ? img(url, 'poster-img', title) : ''}<span class="poster-fallback">${esc(initials(title || '?'))}</span></div>`;
+}
+function badges(m, { compact = false, interactive = false } = {}) {
+  const name = esc(uname(m.recommended_by));
+  const tog = k => (interactive && canEdit(m) ? `data-toggle="${k}"` : '');
   const out = [];
-  if (m.by) {
-    out.push(m.byWatched
-      ? `<span class="badge yes" data-toggle="byWatched">✓ ${compact ? 'Seen it' : name + ' has seen it'}</span>`
-      : `<span class="badge no" data-toggle="byWatched">👀 ${compact ? 'Not seen' : name + " hasn't seen it"}</span>`);
+  if (m.recommended_by) {
+    out.push(m.rec_seen
+      ? `<span class="badge yes" ${tog('rec_seen')}>✓ ${compact ? 'Seen it' : name + ' has seen it'}</span>`
+      : `<span class="badge no" ${tog('rec_seen')}>👀 ${compact ? 'Not seen' : name + " hasn't seen it"}</span>`);
     out.push(m.notify
-      ? `<span class="badge bell" data-toggle="notify">🔔 ${compact ? 'Invite' : 'Tell ' + name + ' about the watch party'}</span>`
-      : `<span class="badge" data-toggle="notify">🔕 ${compact ? "Don't invite" : name + " doesn't need an invite"}</span>`);
+      ? `<span class="badge bell" ${tog('notify')}>🔔 ${compact ? 'Invite' : 'Tell ' + name + ' about the watch party'}</span>`
+      : `<span class="badge" ${tog('notify')}>🔕 ${compact ? "Don't invite" : name + " doesn't need an invite"}</span>`);
   }
-  if (m.series) out.push(`<span class="badge series" data-toggle="series">🎞 Series</span>`);
+  if (m.series) out.push(`<span class="badge series" ${tog('series')}>🎞 Series</span>`);
   return out.join('');
 }
+function fillUserSelect(sel, value, { none = false } = {}) {
+  const v = value ?? sel.value;
+  sel.innerHTML = (none ? '<option value="">Nobody</option>' : '') + S.users.map(u => `<option value="${esc(u.id)}">${esc(u.display_name)}${u.id === S.me?.id ? ' (me)' : ''}</option>`).join('');
+  sel.value = v && S.users.some(u => u.id === v) ? v : (none ? '' : S.me?.id || '');
+}
+function fillColSelect(sel, value) {
+  sel.innerHTML = '<option value="">Not in a collection</option>' + S.collections.map(c => `<option value="${esc(c.id)}">📚 ${esc(c.name)}</option>`).join('');
+  sel.value = value || '';
+}
+function wirePosterPreview(input, target, fallbackEmoji) {
+  const upd = () => {
+    const v = input.value.trim();
+    if (target.tagName === 'IMG') { target.classList.toggle('hidden', !/^https?:\/\//.test(v)); if (/^https?:\/\//.test(v)) target.src = v; }
+    else target.innerHTML = /^https?:\/\//.test(v) ? img(v, 'poster-img') + `<span>${fallbackEmoji}</span>` : `<span>${fallbackEmoji}</span>`;
+  };
+  input.addEventListener('input', upd);
+  return upd;
+}
 
-/* ---------- Tabs ---------- */
-function showView(v) {
-  $$('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === v));
-  $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + v));
-  if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
-  if (v === 'board') renderBoard();
-  if (v === 'trophies') renderTrophies();
-  if (v === 'wheel') drawWheel();
+/* ---------- routing ---------- */
+function route() {
+  const h = location.hash.slice(1);
+  const [v, arg] = h.split('/');
+  view = VIEWS.includes(v) ? v : 'wheel';
+  profileId = view === 'profile' ? (arg || S.me?.id) : null;
+  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.view === view || (view === 'profile' && a.dataset.view === 'crew')));
+  $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
+  $('#meDrop').classList.remove('open');
+  renderView();
   window.scrollTo({ top: 0 });
 }
-$('#tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) showView(b.dataset.view); });
+window.addEventListener('hashchange', () => { if (S.me) route(); });
 
-/* ---------- Wheel ---------- */
+/* ---------- wheel ---------- */
 const canvas = $('#wheel');
 const ctx = canvas.getContext('2d');
-
 function drawWheel() {
-  const items = wheelItems();
+  const items = wheelEntries();
   const W = canvas.width, R = W / 2, cx = R, cy = R;
   ctx.clearRect(0, 0, W, W);
-  $('#wheelEmpty').classList.toggle('hidden', items.length > 0);
+  $('#wheelEmpty').classList.toggle('hidden', items.length > 0 || pool().length + S.collections.length > 0 && skipped.size > 0);
   $('#spinBtn').disabled = items.length === 0 || spinning;
-
-  // outer rim
   ctx.beginPath(); ctx.arc(cx, cy, R - 4, 0, Math.PI * 2);
   const rim = ctx.createLinearGradient(0, 0, W, W);
   rim.addColorStop(0, '#3a3020'); rim.addColorStop(.5, '#1b1712'); rim.addColorStop(1, '#3a3020');
   ctx.fillStyle = rim; ctx.fill();
-
   const r = R - 30;
-  if (!items.length) {
-    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = '#16161d'; ctx.fill();
-    return;
-  }
-  const seg = (Math.PI * 2) / items.length;
-  const n = items.length;
-  items.forEach((m, i) => {
-    const a0 = rotation + i * seg, a1 = a0 + seg;
-    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r, a0, a1); ctx.closePath();
-    // avoid same colour next to each other when wrapping
+  if (!items.length) { ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = '#16161d'; ctx.fill(); return; }
+  const n = items.length, seg = (Math.PI * 2) / n;
+  items.forEach((e, i) => {
+    const a0 = rotation + i * seg;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r, a0, a0 + seg); ctx.closePath();
     let ci = i % WHEEL_COLORS.length;
     if (i === n - 1 && n > 1 && ci === 0) ci = 1 + (i % (WHEEL_COLORS.length - 1));
-    const col = WHEEL_COLORS[ci];
+    const colr = WHEEL_COLORS[ci];
     const g = ctx.createRadialGradient(cx, cy, r * 0.15, cx, cy, r);
-    g.addColorStop(0, shade(col, -35)); g.addColorStop(1, col);
+    g.addColorStop(0, shade(colr, -35)); g.addColorStop(1, colr);
     ctx.fillStyle = g; ctx.fill();
     ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 2; ctx.stroke();
-
-    // label
     ctx.save();
     ctx.translate(cx, cy); ctx.rotate(a0 + seg / 2);
     ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-    const maxW = r * 0.68;
-    let size = Math.max(14, Math.min(34, (seg * r * 0.55)));
-    if (n > 40) size = Math.max(11, size);
+    const size = Math.max(n > 40 ? 11 : 14, Math.min(34, seg * r * 0.55));
     ctx.font = `600 ${size}px Outfit, sans-serif`;
-    let label = m.title;
+    let label = e.label;
+    const maxW = r * 0.68;
     while (ctx.measureText(label).width > maxW && label.length > 3) label = label.slice(0, -2);
-    if (label !== m.title) label = label.trim() + '…';
-    ctx.fillStyle = luminance(col) > 0.55 ? '#1a1205' : '#fff';
+    if (label !== e.label) label = label.trim() + '…';
+    ctx.fillStyle = luminance(colr) > 0.55 ? '#1a1205' : '#fff';
     ctx.shadowColor = 'rgba(0,0,0,0.25)'; ctx.shadowBlur = 4;
     ctx.fillText(label, r - 26, 0);
     ctx.restore();
   });
-
-  // rim pegs
-  for (let i = 0; i < Math.min(n, 60); i++) {
-    const a = rotation + i * (Math.PI * 2 / Math.min(n, 60));
+  const pegs = Math.min(n, 60);
+  for (let i = 0; i < pegs; i++) {
+    const a = rotation + i * (Math.PI * 2 / pegs);
     ctx.beginPath(); ctx.arc(cx + Math.cos(a) * (R - 17), cy + Math.sin(a) * (R - 17), 5, 0, Math.PI * 2);
     ctx.fillStyle = '#f2c46d'; ctx.fill();
   }
-  // inner shine
   const shine = ctx.createRadialGradient(cx, cy - r * 0.4, 0, cx, cy, r);
   shine.addColorStop(0, 'rgba(255,255,255,0.10)'); shine.addColorStop(1, 'rgba(255,255,255,0)');
   ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = shine; ctx.fill();
 }
-function shade(hex, amt) {
-  const n = parseInt(hex.slice(1), 16);
-  const c = v => Math.max(0, Math.min(255, v + amt));
-  return `rgb(${c(n >> 16)},${c((n >> 8) & 255)},${c(n & 255)})`;
-}
-function luminance(hex) {
-  const n = parseInt(hex.slice(1), 16);
-  return (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
-}
-
+function shade(hex, amt) { const n = parseInt(hex.slice(1), 16); const c = v => Math.max(0, Math.min(255, v + amt)); return `rgb(${c(n >> 16)},${c((n >> 8) & 255)},${c(n & 255)})`; }
+function luminance(hex) { const n = parseInt(hex.slice(1), 16); return (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255; }
 let audioCtx;
 function tickSound() {
-  if (!state.settings.sound) return;
+  if (!local.sound) return;
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
     const o = audioCtx.createOscillator(), g = audioCtx.createGain();
@@ -223,370 +349,399 @@ function tickSound() {
     o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + 0.05);
   } catch (e) {}
 }
-
 function spin() {
-  const items = wheelItems();
+  const items = wheelEntries();
   if (spinning || !items.length) return;
-  spinning = true;
-  $('#spinBtn').disabled = true;
-  const n = items.length, seg = Math.PI * 2 / n;
+  spinning = true; $('#spinBtn').disabled = true;
+  const n = items.length, seg = Math.PI * 2 / n, TAU = Math.PI * 2;
   const idx = Math.floor(Math.random() * n);
   const jitter = (Math.random() - 0.5) * seg * 0.7;
   const target = -Math.PI / 2 - (idx + 0.5) * seg - jitter;
-  const TAU = Math.PI * 2;
-  let delta = ((target - rotation) % TAU + TAU) % TAU;
+  const delta = ((target - rotation) % TAU + TAU) % TAU;
   const start = rotation, end = rotation + delta + TAU * (5 + Math.floor(Math.random() * 3));
-  const dur = 5200 + Math.random() * 1200;
-  const t0 = performance.now();
+  const dur = 5200 + Math.random() * 1200, t0 = performance.now();
   let lastSeg = Math.floor(((-Math.PI / 2 - start) % TAU + TAU) % TAU / seg);
   const ease = t => 1 - Math.pow(1 - t, 4);
   const pointer = $('.pointer');
-
+  const picked = items[idx];
   function frame(now) {
     const t = Math.min(1, (now - t0) / dur);
     rotation = start + (end - start) * ease(t);
     const s = Math.floor(((-Math.PI / 2 - rotation) % TAU + TAU) % TAU / seg);
-    if (s !== lastSeg) {
-      lastSeg = s; tickSound();
-      pointer.classList.remove('tick'); void pointer.offsetWidth; pointer.classList.add('tick');
-    }
-    drawWheel();
+    if (s !== lastSeg) { lastSeg = s; tickSound(); pointer.classList.remove('tick'); void pointer.offsetWidth; pointer.classList.add('tick'); }
+    drawWheelFrozen(items);
     if (t < 1) requestAnimationFrame(frame);
-    else {
-      rotation = ((rotation % TAU) + TAU) % TAU;
-      spinning = false;
-      drawWheel();
-      showResult(items[idx]);
-    }
+    else { rotation = ((rotation % TAU) + TAU) % TAU; spinning = false; drawWheel(); showResult(picked); }
   }
   requestAnimationFrame(frame);
 }
+// during a spin, draw the snapshot taken at spin start (sync updates must not change slices mid-spin)
+function drawWheelFrozen(items) { try { wheelEntriesOverride = items; drawWheel(); } finally { wheelEntriesOverride = null; } }
 $('#spinBtn').addEventListener('click', spin);
 canvas.addEventListener('click', spin);
 
-function showResult(m) {
-  currentPick = m;
+function showResult(e) {
+  // re-resolve against the latest data
+  const m = S.items.find(x => x.id === e.item.id);
+  if (!m || m.status !== 'pool') { toast('That one was just changed by someone — spin again'); return; }
+  currentPick = { ...e, item: m };
+  const c = e.kind === 'col' ? col(e.col.id) : null;
+  $('#rLabel').textContent = c ? 'Tonight’s pick · collection' : 'Tonight’s pick';
   $('#rTitle').textContent = m.title;
-  const name = esc(personName(m.by));
-  $('#rMeta').innerHTML = m.by
-    ? `<div class="by">${avatar(m.by)} <span>Recommended by <b>${name}</b></span></div><div class="badges">${badges(m)}</div>`
-    : `<div class="by muted">No one claimed this one</div>${m.series ? `<div class="badges">${badges(m)}</div>` : ''}`;
-  $('#rReroll').disabled = wheelItems().length < 2;
+  if (c) {
+    const list = colItems(c.id), pos = list.findIndex(x => x.id === m.id) + 1;
+    $('#rSub').innerHTML = `📚 ${esc(c.name)} · part ${pos} of ${list.length}`;
+  } else $('#rSub').innerHTML = m.year ? esc(m.year) : '';
+  const posterUrl = m.poster_url || c?.poster_url;
+  $('#rPoster').innerHTML = posterUrl ? img(posterUrl, 'poster-img', m.title) : '';
+  $('#rPoster').classList.toggle('hidden', !posterUrl);
+  $('#m-result .modal-card').classList.toggle('has-poster', !!posterUrl);
+  $('#rMeta').innerHTML = (m.recommended_by
+    ? `<div class="by">${avatar(m.recommended_by)} <span>Recommended by ${ulink(m.recommended_by)}</span></div><div class="badges">${badges(m)}</div>`
+    : `<div class="by muted">No one claimed this one</div>${m.series ? `<div class="badges">${badges(m)}</div>` : ''}`)
+    + (m.note ? `<p class="result-note">“${esc(m.note)}”</p>` : '');
+  $('#rReroll').disabled = wheelEntries().length < 2;
   openModal('result');
-  if (state.settings.confetti && window.confetti) {
-    confetti({ particleCount: 120, spread: 80, origin: { y: 0.35 }, colors: ['#f2c46d', '#ffffff', '#ff7a8a', '#7cc7ff'] });
-  }
+  if (local.confetti && window.confetti) confetti({ particleCount: 120, spread: 80, origin: { y: 0.35 }, colors: ['#f2c46d', '#ffffff', '#ff7a8a', '#7cc7ff'], zIndex: 200 });
 }
 $('#rReroll').addEventListener('click', () => {
   if (!currentPick) return;
-  skipped.add(currentPick.id);
-  closeModal('result');
-  renderAll();
-  setTimeout(spin, 250);
+  skipped.add(currentPick.id); closeModal('result'); renderAll(); setTimeout(spin, 250);
 });
-$('#rWatch').addEventListener('click', () => {
-  if (!currentPick) return;
-  closeModal('result');
-  openWatch(currentPick.id, 'watch');
-});
+$('#rWatch').addEventListener('click', () => { if (!currentPick) return; closeModal('result'); openWatch(currentPick.item.id, 'watch'); });
 $('#rCopy').addEventListener('click', async () => {
-  const m = currentPick; if (!m) return;
-  const who = m.by ? personName(m.by) : '';
-  let txt = `🎬 Movie night! We're watching ${m.title}`;
-  if (who) txt += ` (recommended by ${who})`;
+  const m = currentPick?.item; if (!m) return;
+  const who = m.recommended_by ? uname(m.recommended_by) : '';
+  const c = m.collection_id ? col(m.collection_id) : null;
+  let txt = `🎬 Movie night! We're watching ${m.title}${m.year ? ` (${m.year})` : ''}`;
+  if (c) txt += ` from the ${c.name} collection`;
+  if (who) txt += ` — recommended by ${who}`;
   txt += '.';
   if (who && m.notify) txt += ` ${who}, you're invited! 🍿`;
-  try { await navigator.clipboard.writeText(txt); toast('Invite copied — paste it in your group chat'); }
-  catch (e) { toast(txt); }
+  try { await navigator.clipboard.writeText(txt); toast('Invite copied — paste it in your group chat'); } catch (e) { toast(txt); }
 });
 $('#clearSkipped').addEventListener('click', () => { skipped.clear(); renderAll(); });
 
-/* ---------- Watch / Rate ---------- */
+/* ---------- watch / rate ---------- */
 let watchCtx = null;
 function openWatch(id, mode) {
-  const m = state.movies.find(x => x.id === id);
-  if (!m) return;
+  const m = S.items.find(x => x.id === id); if (!m) return;
   watchCtx = { id, mode };
   $('#wTitle').textContent = m.title;
   $('#wSub').innerHTML = mode === 'watch'
-    ? `Enjoy the movie! Recommended by <b>${esc(personName(m.by))}</b>.`
-    : `Recommended by <b>${esc(personName(m.by))}</b>. Slide to 0 to remove someone's rating.`;
-  $('#wSeriesBox').classList.toggle('hidden', mode !== 'watch');
+    ? `Enjoy the movie! Recommended by <b>${esc(uname(m.recommended_by))}</b>.`
+    : `Recommended by <b>${esc(uname(m.recommended_by))}</b>. Slide to 0 to remove a rating.`;
+  const showSeries = mode === 'watch' && !m.collection_id;
+  $('#wSeriesBox').classList.toggle('hidden', !showSeries);
   $('#wSeries').checked = !!m.series;
   $('#wNext').value = nextTitle(m.title);
   $('#wNextWrap').classList.toggle('hidden', !m.series);
   $('#wSave').textContent = mode === 'watch' ? 'Mark as watched' : 'Save ratings';
-
-  const box = $('#wRatings');
-  if (!state.people.length) {
-    box.innerHTML = `<p class="muted small">Add your friends in the Crew tab to rate movies.</p>`;
-  } else {
-    box.innerHTML = state.people.map(p => {
-      const v = m.ratings?.[p.id] || 0;
-      return `<div class="rate-row">
-        <div class="who">${avatar(p.id)} <span>${esc(p.name)}</span></div>
-        <input type="range" min="0" max="10" step="0.5" value="${v}" data-pid="${p.id}" class="${v ? '' : 'unset'}">
-        <output class="${v ? '' : 'off'}">${v ? fmt(v) : '—'}</output>
-      </div>`;
-    }).join('');
-  }
+  $('#wRatings').innerHTML = S.users.map(u => {
+    const v = m.ratings?.[u.id] || 0;
+    return `<div class="rate-row${u.id === S.me.id ? ' me' : ''}">
+      <div class="who">${avatar(u.id)} <span>${esc(u.display_name)}${u.id === S.me.id ? ' <em>(you)</em>' : ''}</span></div>
+      <input type="range" min="0" max="10" step="0.5" value="${v}" data-uid="${esc(u.id)}" class="${v ? '' : 'unset'}">
+      <output class="${v ? '' : 'off'}">${v ? fmt(v) : '—'}</output>
+    </div>`;
+  }).join('');
   openModal('watch');
 }
 $('#wRatings').addEventListener('input', e => {
   if (e.target.type !== 'range') return;
   const v = +e.target.value, out = e.target.nextElementSibling;
-  out.textContent = v ? fmt(v) : '—';
-  out.classList.toggle('off', !v);
-  e.target.classList.toggle('unset', !v);
+  out.textContent = v ? fmt(v) : '—'; out.classList.toggle('off', !v); e.target.classList.toggle('unset', !v);
 });
 $('#wSeries').addEventListener('change', e => $('#wNextWrap').classList.toggle('hidden', !e.target.checked));
-$('#wSave').addEventListener('click', () => {
+$('#wSave').addEventListener('click', async () => {
   if (!watchCtx) return;
-  const m = state.movies.find(x => x.id === watchCtx.id);
-  if (!m) return;
   const ratings = {};
-  $$('#wRatings input[type=range]').forEach(r => { if (+r.value > 0) ratings[r.dataset.pid] = +r.value; });
-  m.ratings = ratings;
-  if (watchCtx.mode === 'watch') {
-    m.status = 'watched';
-    m.watchedAt = Date.now();
-    skipped.delete(m.id);
-    if ($('#wSeries').checked) {
-      m.series = true;
-      const t = $('#wNext').value.trim();
-      if (t) {
-        const nm = addMovie({ title: t, byName: personName(m.by) === 'Nobody' ? '' : personName(m.by), seen: m.byWatched, notify: m.notify, series: true });
-        if (nm) toast(`“${t}” is on the wheel now`);
-      }
-    } else toast('Marked as watched 🍿');
-  } else toast('Ratings saved');
-  save(); closeModal('watch'); renderAll();
+  $$('#wRatings input[type=range]').forEach(r => { if (+r.value > 0) ratings[r.dataset.uid] = +r.value; });
+  const btn = $('#wSave'); btn.disabled = true;
+  try {
+    if (watchCtx.mode === 'watch') {
+      const next = $('#wSeries').checked && !$('#wSeriesBox').classList.contains('hidden') ? $('#wNext').value.trim() : '';
+      await act('item.watch', { id: watchCtx.id, ratings, next_title: next || null });
+      skipped.delete(currentPick?.id);
+      toast(next ? `Watched! “${next}” is on the wheel now` : 'Marked as watched 🍿');
+    } else { await act('item.rate', { id: watchCtx.id, ratings }); toast('Ratings saved'); }
+    closeModal('watch');
+  } catch (e) {} finally { btn.disabled = false; }
 });
 
-/* ---------- Add / edit ---------- */
+/* ---------- quick add ---------- */
+$('#qaMoreBtn').addEventListener('click', () => {
+  const more = $('#qaMore'); more.classList.toggle('hidden');
+  $('#qaMoreBtn').textContent = more.classList.contains('hidden') ? '＋ Poster & details' : '－ Hide details';
+});
+const qaPrev = wirePosterPreview($('#qaPoster'), $('#qaPosterPrev'), '');
+$('#quickAdd').addEventListener('submit', async e => {
+  e.preventDefault();
+  const title = $('#qaTitle').value.trim(); if (!title) return;
+  const btn = $('#quickAdd [type=submit]'); btn.disabled = true;
+  try {
+    await act('item.add', {
+      title, recommended_by: $('#qaBy').value || null, rec_seen: $('#qaSeen').checked, notify: $('#qaNotify').checked, series: $('#qaSeries').checked,
+      year: $('#qaYear').value, poster_url: $('#qaPoster').value, note: $('#qaNote').value, collection_id: $('#qaCol').value || null,
+    });
+    ['#qaTitle', '#qaYear', '#qaPoster', '#qaNote'].forEach(s => $(s).value = '');
+    $('#qaSeen').checked = false; $('#qaSeries').checked = false; $('#qaCol').value = ''; qaPrev();
+    $('#qaTitle').focus();
+    toast(`Added “${title}”`);
+  } catch (e) {} finally { btn.disabled = false; }
+});
+
+/* ---------- add / edit modal ---------- */
 let editId = null;
+const aPrev = wirePosterPreview($('#aPoster'), $('#aPosterSlot'), '🎬');
 function openAdd(id = null) {
   editId = id;
-  const m = id ? state.movies.find(x => x.id === id) : null;
+  const m = id ? S.items.find(x => x.id === id) : null;
   $('#aHead').textContent = m ? 'Edit movie' : 'Add a movie';
   $('#aSubmit').textContent = m ? 'Save' : 'Add';
-  $('#aTitle').value = m ? m.title : '';
-  $('#aBy').value = m ? (m.by ? personName(m.by) : '') : state.lastBy || '';
-  $('#aSeen').checked = m ? m.byWatched : false;
-  $('#aNotify').checked = m ? m.notify : true;
-  $('#aSeries').checked = m ? m.series : false;
+  $('#aTitle').value = m?.title || '';
+  $('#aYear').value = m?.year || '';
+  $('#aPoster').value = m?.poster_url || '';
+  $('#aNote').value = m?.note || '';
+  fillUserSelect($('#aBy'), m ? m.recommended_by : S.me.id, { none: true });
+  fillColSelect($('#aCol'), m?.collection_id);
+  $('#aSeen').checked = !!m?.rec_seen; $('#aNotify').checked = m ? !!m.notify : true; $('#aSeries').checked = !!m?.series;
+  $('#aDelete').classList.toggle('hidden', !m);
+  const editable = !m || canEdit(m);
+  $$('#addForm input, #addForm select, #addForm textarea').forEach(el => el.disabled = !editable);
+  $('#aSubmit').classList.toggle('hidden', !editable);
+  $('#aDelete').disabled = !editable;
+  aPrev();
   openModal('add');
-  setTimeout(() => $('#aTitle').focus(), 50);
+  if (editable) setTimeout(() => $('#aTitle').focus(), 50);
 }
-$('#addForm').addEventListener('submit', e => {
+$('#addForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const title = $('#aTitle').value.trim();
-  if (!title) return;
-  const byName = $('#aBy').value.trim();
-  if (editId) {
-    const m = state.movies.find(x => x.id === editId);
-    const p = personByName(byName);
-    Object.assign(m, { title, by: p ? p.id : '', byWatched: $('#aSeen').checked, notify: $('#aNotify').checked, series: $('#aSeries').checked });
-    toast('Saved');
-  } else {
-    addMovie({ title, byName, seen: $('#aSeen').checked, notify: $('#aNotify').checked, series: $('#aSeries').checked });
-    state.lastBy = byName;
-    toast(`Added “${title}”`);
-  }
-  save(); closeModal('add'); renderAll();
+  const fields = {
+    title: $('#aTitle').value, year: $('#aYear').value, poster_url: $('#aPoster').value, note: $('#aNote').value,
+    recommended_by: $('#aBy').value || null, collection_id: $('#aCol').value || null,
+    rec_seen: $('#aSeen').checked, notify: $('#aNotify').checked, series: $('#aSeries').checked,
+  };
+  try {
+    if (editId) { await act('item.update', { id: editId, fields }); toast('Saved'); }
+    else { await act('item.add', fields); toast(`Added “${fields.title.trim()}”`); }
+    closeModal('add');
+  } catch (e) {}
+});
+$('#aDelete').addEventListener('click', async () => {
+  const m = S.items.find(x => x.id === editId); if (!m) return;
+  if (!await confirmBox('Remove this movie?', `“${m.title}” will be removed${m.status === 'watched' ? ' along with its ratings' : ''}. You can undo this from the Log.`, 'Remove')) return;
+  try { await act('item.delete', { id: m.id }); closeModal('add'); toast('Removed'); } catch (e) {}
 });
 
-$('#quickAdd').addEventListener('submit', e => {
-  e.preventDefault();
-  const title = $('#qaTitle').value.trim();
-  if (!title) return;
-  const byName = $('#qaBy').value.trim();
-  addMovie({ title, byName, seen: $('#qaSeen').checked, notify: $('#qaNotify').checked, series: $('#qaSeries').checked });
-  state.lastBy = byName;
-  save();
-  $('#qaTitle').value = '';
-  $('#qaSeen').checked = false;
-  $('#qaSeries').checked = false;
-  $('#qaTitle').focus();
-  toast(`Added “${title}”`);
-  renderAll();
+/* ---------- live entries list ---------- */
+const entriesEl = $('#entries');
+const entryLine = m => (m.recommended_by && user(m.recommended_by) ? `${m.title} - ${uname(m.recommended_by)}` : m.title);
+const entriesText = () => pool().map(entryLine).join('\n');
+function userByName(n) {
+  n = n.trim().toLowerCase();
+  return S.users.find(u => u.display_name.toLowerCase() === n || (u.username && u.username === n.replace(/\s+/g, '')));
+}
+function parseEntry(line) {
+  const m = line.match(/^(.+?)\s+[-–—]\s+([^-–—]{1,40})$/);
+  if (m) { const u = userByName(m[2]); if (u) return { title: m[1].trim(), recommended_by: u.id }; }
+  return { title: line.trim() };
+}
+let entriesTimer = null, entriesDirty = false;
+function syncEntries() {
+  clearTimeout(entriesTimer); entriesTimer = null;
+  if (!entriesDirty) return;
+  entriesDirty = false;
+  const lines = entriesEl.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(parseEntry);
+  const old = pool(), used = new Set(), match = new Array(lines.length).fill(null);
+  lines.forEach((l, i) => { const hit = old.find(m => !used.has(m.id) && m.title.toLowerCase() === l.title.toLowerCase()); if (hit) { match[i] = hit; used.add(hit.id); } });
+  lines.forEach((l, i) => { if (match[i]) return; const hit = old[i] && !used.has(old[i].id) ? old[i] : null; if (hit) { match[i] = hit; used.add(hit.id); } });
+  const entries = lines.map((l, i) => ({ ...(match[i] ? { id: match[i].id } : {}), ...l }));
+  act('pool.set', { entries }).catch(() => { if (document.activeElement !== entriesEl) entriesEl.value = entriesText(); });
+}
+entriesEl.addEventListener('input', () => { entriesDirty = true; clearTimeout(entriesTimer); entriesTimer = setTimeout(syncEntries, 900); });
+entriesEl.addEventListener('blur', () => { syncEntries(); setTimeout(() => { if (document.activeElement !== entriesEl && !entriesDirty) entriesEl.value = entriesText(); }, 600); });
+$('#shuffleBtn').addEventListener('click', async () => {
+  const p = pool();
+  for (let i = p.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
+  try { await act('pool.reorder', { ids: p.map(m => m.id), label: 'shuffled the list' }); toast('Shuffled'); } catch (e) {}
+});
+$('#sortBtn').addEventListener('click', async () => {
+  const p = pool().sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
+  try { await act('pool.reorder', { ids: p.map(m => m.id), label: 'sorted the list A–Z' }); toast('Sorted A–Z'); } catch (e) {}
 });
 
-/* ---------- Import ---------- */
+/* ---------- import ---------- */
 function parseImport() {
-  const useDash = $('#iDash').checked;
-  const fallback = $('#iBy').value.trim();
-  return $('#iText').value.split(/\r?\n/)
-    .map(l => l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim())
-    .filter(Boolean)
-    .map(line => {
-      let title = line, by = fallback;
-      if (useDash) {
-        const m = line.match(/^(.+?)\s+[-–—|]\s+([^-–—|]+)$/);
-        if (m) { title = m[1].trim(); by = m[2].trim(); }
-      }
-      return { title, by };
-    });
+  return $('#iText').value.split(/\r?\n/).map(l => l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim()).filter(Boolean).map(line => {
+    const p = parseEntry(line);
+    return { title: p.title, recommended_by: p.recommended_by || $('#iBy').value || null };
+  });
 }
 function updatePreview() {
   const rows = parseImport();
-  const names = [...new Set(rows.map(r => r.by).filter(Boolean))];
-  $('#iPreview').textContent = rows.length
-    ? `${rows.length} movie${rows.length > 1 ? 's' : ''}${names.length ? ' · from ' + names.slice(0, 4).join(', ') + (names.length > 4 ? '…' : '') : ''}`
-    : '';
+  const names = [...new Set(rows.map(r => uname(r.recommended_by)))];
+  $('#iPreview').textContent = rows.length ? `${rows.length} movie${rows.length > 1 ? 's' : ''} · from ${names.slice(0, 4).join(', ')}${names.length > 4 ? '…' : ''}` : '';
 }
-['#iText', '#iBy', '#iDash'].forEach(s => $(s).addEventListener('input', updatePreview));
-$('#iDash').addEventListener('change', updatePreview);
+['#iText', '#iBy'].forEach(s => $(s).addEventListener('input', updatePreview));
 $('#iFile').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
   const txt = await f.text();
   $('#iText').value = ($('#iText').value.trim() ? $('#iText').value.trim() + '\n' : '') + txt;
-  e.target.value = '';
-  updatePreview();
+  e.target.value = ''; updatePreview();
 });
-$('#iSubmit').addEventListener('click', () => {
+$('#iSubmit').addEventListener('click', async () => {
   const rows = parseImport();
   if (!rows.length) { toast('Paste at least one movie'); return; }
   const existing = new Set(pool().map(m => m.title.toLowerCase()));
-  let added = 0, dup = 0;
-  rows.forEach(r => {
-    if (existing.has(r.title.toLowerCase())) { dup++; return; }
-    existing.add(r.title.toLowerCase());
-    addMovie({ title: r.title, byName: r.by, seen: $('#iSeen').checked, notify: $('#iNotify').checked });
-    added++;
-  });
-  if ($('#iBy').value.trim()) state.lastBy = $('#iBy').value.trim();
-  save(); closeModal('import'); renderAll();
-  $('#iText').value = ''; updatePreview();
-  toast(`Added ${added} movie${added === 1 ? '' : 's'}${dup ? ` · skipped ${dup} already on the list` : ''}`);
+  const fresh = rows.filter(r => { const k = r.title.toLowerCase(); if (existing.has(k)) return false; existing.add(k); return true; });
+  const dup = rows.length - fresh.length;
+  if (!fresh.length) { toast('All of those are already on the list'); return; }
+  try {
+    await act('items.bulkAdd', { lines: fresh, rec_seen: $('#iSeen').checked, notify: $('#iNotify').checked });
+    closeModal('import'); $('#iText').value = ''; updatePreview();
+    toast(`Added ${fresh.length} movie${fresh.length === 1 ? '' : 's'}${dup ? ` · skipped ${dup} already on the list` : ''}`);
+  } catch (e) {}
 });
 
-/* ---------- Live entries list (like wheelofnames) ---------- */
-const entriesEl = $('#entries');
-function entryLine(m) { return m.by ? `${m.title} - ${personName(m.by)}` : m.title; }
-function entriesText() { return pool().map(entryLine).join('\n'); }
-function parseEntryLine(line, create) {
-  // "Title - Name": the name part only counts if it's short (1–3 words)
-  const m = line.match(/^(.+?)\s+[-–—]\s+([^-–—]{1,40})$/);
-  if (m && m[2].trim().split(/\s+/).length <= 3) {
-    const p = personByName(m[2].trim(), create);
-    if (p || create) return { title: m[1].trim(), pid: p ? p.id : '' , named: true };
-    return { title: m[1].trim(), pid: null, named: true }; // unknown name while typing: keep current
-  }
-  return { title: line.trim(), pid: '', named: false };
+/* ---------- collections ---------- */
+let editColId = null;
+const cPrev = wirePosterPreview($('#cPoster'), $('#cPosterSlot'), '📚');
+function openCollection(id = null) {
+  editColId = id;
+  const c = id ? col(id) : null;
+  $('#cHead').textContent = c ? 'Edit collection' : 'New collection';
+  $('#cSubmit').textContent = c ? 'Save' : 'Create';
+  $('#cName').value = c?.name || '';
+  $('#cPoster').value = c?.poster_url || '';
+  $('#cNote').value = c?.note || '';
+  fillUserSelect($('#cBy'), c ? c.recommended_by : S.me.id);
+  $('#cMovies').value = c ? colItems(c.id).map(m => m.title).join('\n') : '';
+  $('#cOnWheel').checked = c ? !!c.on_wheel : true; $('#cSeen').checked = !!c?.rec_seen; $('#cNotify').checked = c ? !!c.notify : true;
+  $('#cDelete').classList.toggle('hidden', !c);
+  const editable = !c || canEdit(c);
+  $$('#colForm input, #colForm select, #colForm textarea').forEach(el => el.disabled = !editable);
+  $('#cSubmit').classList.toggle('hidden', !editable);
+  cPrev();
+  openModal('collection');
+  if (editable) setTimeout(() => $('#cName').focus(), 50);
 }
-function syncFromEntries(create) {
-  const lines = entriesEl.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => parseEntryLine(l, create));
-  const old = pool();
+$('#colForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const titles = $('#cMovies').value.split(/\r?\n/).map(l => l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim()).filter(Boolean);
+  const cur = editColId ? colItems(editColId) : [];
   const used = new Set();
-  const match = new Array(lines.length).fill(null);
-  // 1) same title
-  lines.forEach((l, i) => {
-    const hit = old.find(m => !used.has(m.id) && m.title.toLowerCase() === l.title.toLowerCase());
-    if (hit) { match[i] = hit; used.add(hit.id); }
+  const movies = titles.map((t, i) => {
+    let hit = cur.find(m => !used.has(m.id) && m.title.toLowerCase() === t.toLowerCase());
+    if (!hit && cur[i] && !used.has(cur[i].id) && !titles.some(x => x.toLowerCase() === cur[i].title.toLowerCase())) hit = cur[i];
+    if (hit) used.add(hit.id);
+    return hit ? { id: hit.id, title: t } : { title: t };
   });
-  // 2) same position → treat as a rename (keeps its settings)
-  lines.forEach((l, i) => {
-    if (match[i]) return;
-    const hit = old[i] && !used.has(old[i].id) ? old[i] : null;
-    if (hit) { match[i] = hit; used.add(hit.id); }
-  });
-  const newPool = lines.map((l, i) => {
-    let m = match[i];
-    if (!m) {
-      m = { id: uid(), title: l.title, by: '', byWatched: false, notify: true, series: false, status: 'pool', addedAt: Date.now(), watchedAt: null, ratings: {} };
-    }
-    m.title = l.title;
-    if (l.pid !== null) m.by = l.pid;
-    return m;
-  });
-  const removed = old.filter(m => !used.has(m.id));
-  removed.forEach(m => skipped.delete(m.id));
-  state.movies = [...state.movies.filter(m => m.status !== 'pool'), ...newPool];
-  save();
-}
-let entriesTimer;
-entriesEl.addEventListener('input', () => {
-  clearTimeout(entriesTimer);
-  entriesTimer = setTimeout(() => { syncFromEntries(false); renderAll({ keepEntries: true }); }, 250);
+  try {
+    await act('collection.save', {
+      id: editColId, name: $('#cName').value, poster_url: $('#cPoster').value, note: $('#cNote').value, recommended_by: $('#cBy').value,
+      on_wheel: $('#cOnWheel').checked, rec_seen: $('#cSeen').checked, notify: $('#cNotify').checked, movies,
+    });
+    closeModal('collection'); toast(editColId ? 'Collection saved' : 'Collection created 📚');
+  } catch (e) {}
 });
-entriesEl.addEventListener('change', () => {
-  clearTimeout(entriesTimer);
-  syncFromEntries(true); renderAll();
-});
-$('#shuffleBtn').addEventListener('click', () => {
-  const p = pool();
-  for (let i = p.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
-  state.movies = [...state.movies.filter(m => m.status !== 'pool'), ...p];
-  save(); renderAll(); toast('Shuffled');
-});
-$('#sortBtn').addEventListener('click', () => {
-  const p = pool().sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true }));
-  state.movies = [...state.movies.filter(m => m.status !== 'pool'), ...p];
-  save(); renderAll(); toast('Sorted A–Z');
+$('#cDelete').addEventListener('click', async () => {
+  const c = col(editColId); if (!c) return;
+  if (!await confirmBox(`Delete “${c.name}”?`, 'Movies you already watched stay in your history. Unwatched ones are removed. You can undo this from the Log.', 'Delete')) return;
+  try { await act('collection.delete', { id: c.id }); closeModal('collection'); toast('Collection deleted'); } catch (e) {}
 });
 
-/* ---------- Lists ---------- */
-function renderList() {
-  const q = $('#listSearch').value.trim().toLowerCase();
-  const items = pool().filter(m => !q || m.title.toLowerCase().includes(q) || personName(m.by).toLowerCase().includes(q))
-    .sort((a, b) => b.addedAt - a.addedAt);
-  const el = $('#movieList');
-  if (!pool().length) {
-    el.innerHTML = `<div class="empty"><b>No movies yet</b>Add one, or paste a whole list at once.<div class="row-actions" style="justify-content:center;margin-top:16px"><button class="btn gold" data-open="import">📋 Paste a list</button></div></div>`;
-    return;
-  }
-  if (!items.length) { el.innerHTML = `<div class="empty"><b>No matches</b>Try another search.</div>`; return; }
-  el.innerHTML = items.map(m => `
-    <div class="movie" data-id="${m.id}">
-      ${avatar(m.by)}
-      <div>
-        <div class="movie-title">${esc(m.title)}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
-        <div class="movie-sub"><span>by ${esc(personName(m.by))}</span>${badges(m, { compact: true })}</div>
+/* ---------- list views ---------- */
+function movieRow(m, { mode = 'pool' } = {}) {
+  const editable = canEdit(m);
+  const a = avgOf(m), n = Object.values(m.ratings || {}).filter(v => v > 0).length;
+  const c = m.collection_id ? col(m.collection_id) : null;
+  if (mode === 'history') {
+    const chips = Object.entries(m.ratings || {}).filter(([, v]) => v > 0).map(([uid, v]) => `<span class="rchip">${esc(uname(uid))} <b>${fmt(v)}</b></span>`).join('');
+    return `<div class="movie" data-id="${esc(m.id)}">
+      ${poster(m.poster_url || c?.poster_url, m.title, 'poster sm')}
+      <div class="movie-main">
+        <div class="movie-title">${esc(m.title)}${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}</div>
+        <div class="movie-sub">${ulink(m.recommended_by, true)}<span class="dot">·</span><span>${dateStr(m.watched_at)}</span>${c ? `<span class="badge series">📚 ${esc(c.name)}</span>` : ''}</div>
+        ${chips ? `<div class="rating-chips">${chips}</div>` : ''}
       </div>
-      <div class="movie-actions">
-        <button class="btn sm" data-act="watch">🍿 Watch</button>
-        <button class="btn sm ghost" data-act="edit">Edit</button>
-        <button class="btn sm ghost" data-act="delete">Remove</button>
-      </div>
-    </div>`).join('');
-}
-$('#listSearch').addEventListener('input', renderList);
-
-function renderHistory() {
-  const items = watched();
-  const el = $('#historyList');
-  if (!items.length) { el.innerHTML = `<div class="empty"><b>Nothing watched yet</b>Spin the wheel and hit “Watch it”.</div>`; return; }
-  el.innerHTML = items.map(m => {
-    const a = avgOf(m);
-    const n = Object.values(m.ratings || {}).filter(v => v > 0).length;
-    const chips = Object.entries(m.ratings || {}).filter(([, v]) => v > 0)
-      .map(([pid, v]) => `<span class="rchip">${esc(personName(pid))} <b>${fmt(v)}</b></span>`).join('');
-    const date = m.watchedAt ? new Date(m.watchedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
-    return `
-    <div class="movie" data-id="${m.id}">
       <div class="score ${a == null ? 'none' : ''}">${a == null ? '—' : fmt(a)}<small>${n ? n + ' rating' + (n > 1 ? 's' : '') : 'not rated'}</small></div>
-      <div>
-        <div class="movie-title">${esc(m.title)}</div>
-        <div class="movie-sub">${avatar(m.by)}<span>by ${esc(personName(m.by))} · ${date}</span></div>
-        ${chips ? `<div class="rating-chips" style="margin-top:8px">${chips}</div>` : ''}
-      </div>
       <div class="movie-actions">
         <button class="btn sm gold" data-act="rate">${n ? 'Edit ratings' : 'Rate'}</button>
-        <button class="btn sm ghost" data-act="unwatch">Back on wheel</button>
-        <button class="btn sm ghost" data-act="delete">Delete</button>
+        ${editable ? '<button class="btn sm ghost" data-act="unwatch">Back on wheel</button>' : ''}
+        <button class="btn sm ghost" data-act="edit">${editable ? 'Edit' : 'Details'}</button>
       </div>
     </div>`;
-  }).join('');
+  }
+  return `<div class="movie" data-id="${esc(m.id)}">
+    ${poster(m.poster_url, m.title, 'poster sm')}
+    <div class="movie-main">
+      <div class="movie-title">${esc(m.title)}${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
+      <div class="movie-sub">${ulink(m.recommended_by, true)}${badges(m, { compact: true, interactive: true })}</div>
+      ${m.note ? `<div class="movie-note">“${esc(m.note)}”</div>` : ''}
+    </div>
+    <div class="movie-actions">
+      <button class="btn sm" data-act="watch">🍿 Watch</button>
+      <button class="btn sm ghost" data-act="edit">${editable ? 'Edit' : 'Details'}</button>
+    </div>
+  </div>`;
 }
+function renderList() {
+  const q = $('#listSearch').value.trim().toLowerCase();
+  const match = m => !q || m.title.toLowerCase().includes(q) || uname(m.recommended_by).toLowerCase().includes(q);
+  // collections
+  const cols = S.collections.filter(c => !q || c.name.toLowerCase().includes(q) || colItems(c.id).some(match));
+  $('#colSection').innerHTML = cols.length ? `<h3 class="section-title">Collections</h3><div class="col-grid">${cols.map(c => {
+    const list = colItems(c.id), done = list.filter(m => m.status === 'watched').length, next = nextOf(c.id);
+    return `<div class="col-card" data-col="${esc(c.id)}">
+      <div class="col-top">
+        ${poster(c.poster_url || list[0]?.poster_url, c.name, 'poster md')}
+        <div class="col-info">
+          <div class="col-name">📚 ${esc(c.name)}</div>
+          <div class="movie-sub">${ulink(c.recommended_by, true)}</div>
+          <div class="progress"><i style="width:${list.length ? (done / list.length) * 100 : 0}%"></i></div>
+          <div class="muted small">${done} of ${list.length} watched${next ? ` · next: <b>${esc(next.title)}</b>` : list.length ? ' · all done 🎉' : ''}</div>
+          <div class="col-actions">
+            <label class="toggle sm"><input type="checkbox" data-colwheel ${c.on_wheel ? 'checked' : ''} ${canEdit(c) ? '' : 'disabled'}><span></span> On wheel</label>
+            <button class="btn sm ghost" data-coledit>${canEdit(c) ? 'Edit' : 'Details'}</button>
+          </div>
+        </div>
+      </div>
+      <ol class="col-movies">${list.map((m, i) => {
+        const st = m.status === 'watched' ? 'done' : m === next ? 'next' : 'todo';
+        const a = avgOf(m);
+        return `<li class="cm ${st}" data-id="${esc(m.id)}"><span class="cm-n">${i + 1}</span><span class="cm-t">${esc(m.title)}</span>
+          <span class="cm-s">${st === 'done' ? `✓ ${a != null ? fmt(a) : 'watched'}` : st === 'next' ? '▶ Next up' : 'Upcoming'}</span></li>`;
+      }).join('')}</ol>
+    </div>`;
+  }).join('')}</div>` : '';
+  const items = pool().filter(match);
+  $('#moviesTitle').classList.toggle('hidden', !S.collections.length);
+  const el = $('#movieList');
+  if (!pool().length) el.innerHTML = `<div class="empty"><b>No movies yet</b>Recommend one, or paste a whole list at once.<div class="row-actions center"><button class="btn gold" data-open="import">📋 Paste a list</button></div></div>`;
+  else if (!items.length) el.innerHTML = `<div class="empty"><b>No matches</b>Try another search.</div>`;
+  else el.innerHTML = items.map(m => movieRow(m)).join('');
+}
+$('#listSearch').addEventListener('input', renderList);
+function renderHistory() {
+  const q = $('#histSearch').value.trim().toLowerCase();
+  const items = watched().filter(m => !q || m.title.toLowerCase().includes(q) || uname(m.recommended_by).toLowerCase().includes(q));
+  $('#historyList').innerHTML = items.length ? items.map(m => movieRow(m, { mode: 'history' })).join('')
+    : `<div class="empty"><b>${watched().length ? 'No matches' : 'Nothing watched yet'}</b>${watched().length ? 'Try another search.' : 'Spin the wheel and hit “Watch it”.'}</div>`;
+}
+$('#histSearch').addEventListener('input', renderHistory);
 
+/* ---------- global clicks ---------- */
 document.addEventListener('click', async e => {
   const open = e.target.closest('[data-open]');
   if (open) {
+    e.preventDefault();
     const what = open.dataset.open;
     closeAll();
     if (what === 'add') openAdd();
-    else { if (what === 'import') { $('#iBy').value = state.lastBy || ''; updatePreview(); } openModal(what); if (what === 'import') setTimeout(() => $('#iText').focus(), 50); }
+    else if (what === 'collection') openCollection();
+    else if (what === 'newUser') openNewUser();
+    else if (what === 'import') { fillUserSelect($('#iBy'), S.me.id, { none: true }); updatePreview(); openModal('import'); setTimeout(() => $('#iText').focus(), 50); }
     return;
   }
   if (e.target.matches('[data-close]') || e.target.classList.contains('modal')) {
@@ -594,93 +749,84 @@ document.addEventListener('click', async e => {
     if (modal && modal.id !== 'm-confirm') modal.classList.remove('open');
     return;
   }
+  if (!e.target.closest('.me-menu')) $('#meDrop').classList.remove('open');
   const tog = e.target.closest('.movie [data-toggle]');
   if (tog) {
-    const m = state.movies.find(x => x.id === tog.closest('.movie').dataset.id);
-    const k = tog.dataset.toggle;
-    m[k] = !m[k]; save(); renderAll(); return;
+    const m = S.items.find(x => x.id === tog.closest('.movie').dataset.id);
+    if (m) act('item.update', { id: m.id, fields: { [tog.dataset.toggle]: !m[tog.dataset.toggle] } }).catch(() => {});
+    return;
   }
-  const act = e.target.closest('.movie [data-act]');
-  if (!act) return;
-  const id = act.closest('.movie').dataset.id;
-  const m = state.movies.find(x => x.id === id);
-  if (!m) return;
-  switch (act.dataset.act) {
-    case 'watch': openWatch(id, 'watch'); break;
-    case 'rate': openWatch(id, 'rate'); break;
-    case 'edit': openAdd(id); break;
-    case 'unwatch':
-      m.status = 'pool'; m.watchedAt = null; save(); renderAll(); toast(`“${m.title}” is back on the wheel`); break;
-    case 'delete':
-      if (await confirmBox('Remove this movie?', `“${m.title}” will be deleted${m.status === 'watched' ? ' along with its ratings' : ''}.`, 'Remove')) {
-        state.movies = state.movies.filter(x => x.id !== id); skipped.delete(id); save(); renderAll(); toast('Removed');
-      }
-      break;
+  const a = e.target.closest('.movie [data-act]');
+  if (a) {
+    const id = a.closest('.movie').dataset.id, m = S.items.find(x => x.id === id); if (!m) return;
+    if (a.dataset.act === 'watch') openWatch(id, 'watch');
+    else if (a.dataset.act === 'rate') openWatch(id, 'rate');
+    else if (a.dataset.act === 'edit') openAdd(id);
+    else if (a.dataset.act === 'unwatch') { act('item.unwatch', { id }).then(() => toast(`“${m.title}” is back on the wheel`)).catch(() => {}); }
+    return;
+  }
+  const colCard = e.target.closest('[data-col]');
+  if (colCard) {
+    const cid = colCard.dataset.col;
+    if (e.target.closest('[data-coledit]')) { openCollection(cid); return; }
+    const cm = e.target.closest('.cm');
+    if (cm) { const m = S.items.find(x => x.id === cm.dataset.id); if (m?.status === 'watched') openWatch(m.id, 'rate'); else if (m) openAdd(m.id); }
+  }
+});
+document.addEventListener('change', e => {
+  if (e.target.matches('[data-colwheel]')) {
+    const cid = e.target.closest('[data-col]').dataset.col;
+    act('collection.toggle', { id: cid, on_wheel: e.target.checked }).catch(() => renderList());
   }
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') $$('.modal.open').forEach(m => { if (m.id !== 'm-confirm') m.classList.remove('open'); });
-  if (e.code === 'Space' && $('#view-wheel').classList.contains('active') && !$('.modal.open') && !/INPUT|TEXTAREA|SELECT|BUTTON/.test(document.activeElement.tagName)) {
-    e.preventDefault(); spin();
-  }
+  if (e.key === 'Escape') { closeAll(); $('#meDrop').classList.remove('open'); }
+  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
+  if (!S.me || typing || $('.modal.open')) return;
+  if (e.code === 'Space' && view === 'wheel' && document.activeElement?.tagName !== 'BUTTON') { e.preventDefault(); spin(); }
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+  if ((e.ctrlKey || e.metaKey) && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); redo(); }
 });
+$('#meBtn').addEventListener('click', e => { e.stopPropagation(); $('#meDrop').classList.toggle('open'); });
 
-/* ---------- Periods ---------- */
+/* ---------- periods / leaderboard ---------- */
 function startOfWeek(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return x; }
 function periodRange(type, offset = 0, ref = new Date()) {
   if (type === 'all') return { type, start: 0, end: Infinity, label: 'All time' };
   let start, end;
-  if (type === 'week') {
-    start = startOfWeek(ref); start.setDate(start.getDate() + offset * 7);
-    end = new Date(start); end.setDate(end.getDate() + 7);
-  } else if (type === 'month') {
-    start = new Date(ref.getFullYear(), ref.getMonth() + offset, 1);
-    end = new Date(start.getFullYear(), start.getMonth() + 1, 1);
-  } else {
-    start = new Date(ref.getFullYear() + offset, 0, 1);
-    end = new Date(start.getFullYear() + 1, 0, 1);
-  }
+  if (type === 'week') { start = startOfWeek(ref); start.setDate(start.getDate() + offset * 7); end = new Date(start); end.setDate(end.getDate() + 7); }
+  else if (type === 'month') { start = new Date(ref.getFullYear(), ref.getMonth() + offset, 1); end = new Date(start.getFullYear(), start.getMonth() + 1, 1); }
+  else { start = new Date(ref.getFullYear() + offset, 0, 1); end = new Date(start.getFullYear() + 1, 0, 1); }
   return { type, start: +start, end: +end, label: periodLabel(type, start, end) };
 }
 function periodLabel(type, start, end) {
   const s = new Date(start), e = new Date(+end - 1);
   if (type === 'week') {
-    const sameMonth = s.getMonth() === e.getMonth();
-    const a = s.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    const b = e.toLocaleDateString(undefined, sameMonth ? { day: 'numeric' } : { month: 'short', day: 'numeric' });
-    return `${a} – ${b}, ${e.getFullYear()}`;
+    const same = s.getMonth() === e.getMonth();
+    return `${s.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} – ${e.toLocaleDateString(undefined, same ? { day: 'numeric' } : { month: 'short', day: 'numeric' })}, ${e.getFullYear()}`;
   }
   if (type === 'month') return s.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
   return String(s.getFullYear());
 }
-const inRange = (m, r) => (m.watchedAt || 0) >= r.start && (m.watchedAt || 0) < r.end;
-
-/* ---------- Leaderboard ---------- */
-function computeBoard(range = { start: 0, end: Infinity }) {
-  const ignoreSelf = state.settings.ignoreSelf;
-  return state.people.map(p => {
-    const movies = watched().filter(m => m.by === p.id && inRange(m, range));
-    const vals = [];
-    movies.forEach(m => Object.entries(m.ratings || {}).forEach(([k, v]) => { if (v > 0 && !(ignoreSelf && k === p.id)) vals.push(v); }));
-    const total = vals.reduce((a, b) => a + b, 0);
-    const best = movies.map(m => ({ m, a: avgOf(m, ignoreSelf ? p.id : null) })).filter(x => x.a != null).sort((a, b) => b.a - a.a)[0];
-    return { p, count: movies.length, ratings: vals.length, total, avg: vals.length ? total / vals.length : null, best };
-  }).filter(r => r.count > 0);
+const inRange = (m, r) => ts(m.watched_at) >= r.start && ts(m.watched_at) < r.end;
+function statsFor(uid, range = { start: 0, end: Infinity }) {
+  const movies = watched().filter(m => m.recommended_by === uid && inRange(m, range));
+  const vals = [];
+  movies.forEach(m => Object.entries(m.ratings || {}).forEach(([k, v]) => { if (v > 0 && !(local.ignoreSelf && k === uid)) vals.push(v); }));
+  const total = vals.reduce((a, b) => a + b, 0);
+  const best = movies.map(m => ({ m, a: avgOf(m, local.ignoreSelf ? uid : null) })).filter(x => x.a != null).sort((a, b) => b.a - a.a)[0];
+  return { u: user(uid), id: uid, count: movies.length, ratings: vals.length, total, avg: vals.length ? total / vals.length : null, best, movies };
 }
+const computeBoard = range => S.users.map(u => statsFor(u.id, range)).filter(r => r.count > 0);
 function sortBoard(rows) {
   const key = { avg: r => r.avg ?? -1, total: r => r.total, count: r => r.count }[boardSort];
   return rows.sort((a, b) => key(b) - key(a) || (b.avg ?? -1) - (a.avg ?? -1) || b.ratings - a.ratings);
 }
-function metric(r) {
-  if (boardSort === 'avg') return r.avg == null ? '—' : fmt(r.avg);
-  if (boardSort === 'total') return fmt(r.total);
-  return r.count;
-}
+const metric = r => (boardSort === 'avg' ? (r.avg == null ? '—' : fmt(r.avg)) : boardSort === 'total' ? fmt(r.total) : r.count);
 const metricLabel = () => ({ avg: 'avg rating', total: 'total points', count: 'movies watched' }[boardSort]);
-
-function currentRange() { return periodRange(boardPeriod, periodOffset); }
 function renderBoard() {
-  const range = currentRange();
+  const range = periodRange(boardPeriod, periodOffset);
   $('#periodNav').classList.toggle('hidden', boardPeriod === 'all');
   const thisOne = { week: 'This week', month: 'This month', year: 'This year' }[boardPeriod];
   const lastOne = { week: 'Last week', month: 'Last month', year: 'Last year' }[boardPeriod];
@@ -688,102 +834,66 @@ function renderBoard() {
   $('#periodNext').disabled = periodOffset >= 0;
   const rows = sortBoard(computeBoard(range));
   const medals = ['🥇', '🥈', '🥉'];
-  $('#podium').style.gridTemplateColumns = `repeat(${Math.max(1, Math.min(3, rows.length))}, minmax(0, ${rows.length >= 3 ? '1fr' : '280px'}))`;
-  $('#podium').style.justifyContent = 'center';
-  $('#podium').innerHTML = rows.length
-    ? rows.slice(0, 3).map((r, i) => `
-      <div class="pod p${i + 1}">
-        <div class="medal">${medals[i]}</div>
-        ${avatar(r.p.id, 'lg')}
-        <div class="pname">${esc(r.p.name)}</div>
-        <div class="pval">${metric(r)}</div>
-        <div class="psub">${metricLabel()}</div>
-      </div>`).join('')
+  const pod = $('#podium');
+  pod.style.gridTemplateColumns = `repeat(${Math.max(1, Math.min(3, rows.length))}, minmax(0, ${rows.length >= 3 ? '1fr' : '280px'}))`;
+  pod.innerHTML = rows.length ? rows.slice(0, 3).map((r, i) => `
+    <a class="pod p${i + 1}" href="#profile/${esc(r.id)}">
+      <div class="medal">${medals[i]}</div>${avatar(r.id, 'lg')}
+      <div class="pname">${esc(uname(r.id))}</div><div class="pval">${metric(r)}</div><div class="psub">${metricLabel()}</div>
+    </a>`).join('')
     : `<div class="empty" style="grid-column:1/-1"><b>No scores ${boardPeriod === 'all' ? 'yet' : 'for this ' + boardPeriod}</b>${boardPeriod === 'all' ? 'Watch and rate a few movies to start the leaderboard.' : 'Nobody watched and rated a movie in this period.'}</div>`;
-
-  const col = { avg: 2, total: 3, count: 4 }[boardSort];
+  const colIdx = { avg: 2, total: 3, count: 4 }[boardSort];
   $('#boardTable').innerHTML = rows.length ? `
     <thead><tr><th></th><th>Recommender</th><th class="num">Avg</th><th class="num">Points</th><th class="num">Movies</th><th class="num">Ratings</th></tr></thead>
-    <tbody>${rows.map((r, i) => `
-      <tr class="sorted">
-        <td class="rank">${i + 1}</td>
-        <td><div class="who">${avatar(r.p.id)} <div>${esc(r.p.name)}${r.best ? `<div class="muted small">Best: ${esc(r.best.m.title)} (${fmt(r.best.a)})</div>` : ''}</div></div></td>
-        <td class="num ${col === 2 ? 'sortcol' : ''}">${r.avg == null ? '—' : fmt(r.avg)}</td>
-        <td class="num ${col === 3 ? 'sortcol' : ''}">${fmt(r.total)}</td>
-        <td class="num ${col === 4 ? 'sortcol' : ''}">${r.count}</td>
-        <td class="num">${r.ratings}</td>
-      </tr>`).join('')}</tbody>` : '<tbody><tr><td class="muted">Nobody on the board yet.</td></tr></tbody>';
-
+    <tbody>${rows.map((r, i) => `<tr>
+      <td class="rank">${i + 1}</td>
+      <td><div class="who">${ulink(r.id, true)}</div>${r.best ? `<div class="muted small best">Best: ${esc(r.best.m.title)} (${fmt(r.best.a)})</div>` : ''}</td>
+      <td class="num ${colIdx === 2 ? 'sortcol' : ''}">${r.avg == null ? '—' : fmt(r.avg)}</td>
+      <td class="num ${colIdx === 3 ? 'sortcol' : ''}">${fmt(r.total)}</td>
+      <td class="num ${colIdx === 4 ? 'sortcol' : ''}">${r.count}</td>
+      <td class="num">${r.ratings}</td></tr>`).join('')}</tbody>` : '<tbody><tr><td class="muted">Nobody on the board yet.</td></tr></tbody>';
   $('#chartTitle').textContent = { avg: 'Average rating by recommender', total: 'Total points by recommender', count: 'Movies watched by recommender' }[boardSort];
-  renderCharts(rows, range);
+  const vals = rows.map(r => boardSort === 'avg' ? +(r.avg ?? 0).toFixed(2) : boardSort === 'total' ? +r.total.toFixed(1) : r.count);
+  barChart('bar', $('#boardChart'), rows.map(r => uname(r.id)), vals, rows.map(r => userColor(r.id)), { max: boardSort === 'avg' ? 10 : undefined, label: v => `${fmt(v)} ${metricLabel()}` });
+  const hist = watched().slice().reverse().filter(m => avgOf(m) != null && inRange(m, range));
+  barChart('line', $('#timelineChart'), hist.map(m => m.title.length > 18 ? m.title.slice(0, 17) + '…' : m.title), hist.map(m => +avgOf(m).toFixed(2)), hist.map(m => userColor(m.recommended_by)),
+    { max: 10, title: i => hist[i].title, label: (v, i) => `${fmt(v)} / 10 · by ${uname(hist[i].recommended_by)}` });
 }
-$('#boardPeriod').addEventListener('click', e => {
-  const b = e.target.closest('button'); if (!b) return;
-  boardPeriod = b.dataset.period; periodOffset = 0;
-  $$('#boardPeriod button').forEach(x => x.classList.toggle('active', x === b));
-  renderBoard();
-});
+function barChart(key, el, labels, data, colors, { max, label, title } = {}) {
+  if (!window.Chart || !el) return;
+  Chart.defaults.color = '#9a96a3'; Chart.defaults.font.family = 'Outfit, sans-serif'; Chart.defaults.borderColor = 'rgba(255,255,255,0.06)';
+  charts[key]?.destroy();
+  charts[key] = new Chart(el, {
+    type: 'bar',
+    data: { labels, datasets: [{ data, backgroundColor: colors, borderRadius: 8, maxBarThickness: 46 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: { duration: 400 },
+      plugins: { legend: { display: false }, tooltip: { backgroundColor: '#1d1d25', borderColor: 'rgba(255,255,255,0.12)', borderWidth: 1, padding: 10, displayColors: false,
+        callbacks: { ...(title ? { title: c => title(c[0].dataIndex) } : {}), label: c => (label ? label(c.raw, c.dataIndex) : fmt(c.raw)) } } },
+      scales: { y: { beginAtZero: true, max, grid: { color: 'rgba(255,255,255,0.05)' } }, x: { grid: { display: false }, ticks: { maxRotation: 50, autoSkip: true } } },
+    },
+  });
+}
+$('#boardSort').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; boardSort = b.dataset.sort; $$('#boardSort button').forEach(x => x.classList.toggle('active', x === b)); renderBoard(); });
+$('#boardPeriod').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; boardPeriod = b.dataset.period; periodOffset = 0; $$('#boardPeriod button').forEach(x => x.classList.toggle('active', x === b)); renderBoard(); });
 $('#periodPrev').addEventListener('click', () => { periodOffset--; renderBoard(); });
 $('#periodNext').addEventListener('click', () => { if (periodOffset < 0) { periodOffset++; renderBoard(); } });
-$('#boardSort').addEventListener('click', e => {
-  const b = e.target.closest('button'); if (!b) return;
-  boardSort = b.dataset.sort;
-  $$('#boardSort button').forEach(x => x.classList.toggle('active', x === b));
-  renderBoard();
-});
 
-function renderCharts(rows, range) {
-  if (!window.Chart) return;
-  Chart.defaults.color = '#9a96a3';
-  Chart.defaults.font.family = 'Outfit, sans-serif';
-  Chart.defaults.borderColor = 'rgba(255,255,255,0.06)';
-  const tooltip = { backgroundColor: '#1d1d25', borderColor: 'rgba(255,255,255,0.12)', borderWidth: 1, padding: 10, titleColor: '#f4f1ea', bodyColor: '#f4f1ea', displayColors: false };
-
-  const vals = rows.map(r => boardSort === 'avg' ? +(r.avg ?? 0).toFixed(2) : boardSort === 'total' ? +r.total.toFixed(1) : r.count);
-  charts.bar?.destroy();
-  charts.bar = new Chart($('#boardChart'), {
-    type: 'bar',
-    data: { labels: rows.map(r => r.p.name), datasets: [{ data: vals, backgroundColor: rows.map(r => r.p.color), borderRadius: 8, maxBarThickness: 46 }] },
-    options: {
-      responsive: true, maintainAspectRatio: false,
-      plugins: { legend: { display: false }, tooltip: { ...tooltip, callbacks: { label: c => `${fmt(c.raw)} ${metricLabel()}` } } },
-      scales: { y: { beginAtZero: true, max: boardSort === 'avg' ? 10 : undefined, grid: { color: 'rgba(255,255,255,0.05)' } }, x: { grid: { display: false } } }
-    }
-  });
-
-  const hist = watched().slice().reverse().filter(m => avgOf(m) != null && inRange(m, range));
-  charts.line?.destroy();
-  charts.line = new Chart($('#timelineChart'), {
-    type: 'bar',
-    data: {
-      labels: hist.map(m => m.title.length > 18 ? m.title.slice(0, 17) + '…' : m.title),
-      datasets: [{ data: hist.map(m => +avgOf(m).toFixed(2)), backgroundColor: hist.map(m => person(m.by)?.color || '#55535c'), borderRadius: 6, maxBarThickness: 34 }]
-    },
-    options: {
-      responsive: true, maintainAspectRatio: false,
-      plugins: { legend: { display: false }, tooltip: { ...tooltip, callbacks: { title: c => hist[c[0].dataIndex].title, label: c => `${fmt(c.raw)} / 10 · by ${personName(hist[c.dataIndex].by)}` } } },
-      scales: { y: { beginAtZero: true, max: 10, grid: { color: 'rgba(255,255,255,0.05)' } }, x: { grid: { display: false }, ticks: { maxRotation: 50, minRotation: 0, autoSkip: true } } }
-    }
-  });
-}
-
-/* ---------- Trophies (automatic) ---------- */
+/* ---------- trophies ---------- */
 function winnerOf(range) {
   const rows = computeBoard(range).filter(r => r.avg != null);
   rows.sort((a, b) => b.avg - a.avg || b.ratings - a.ratings || b.count - a.count);
   return rows[0] || null;
 }
 function allTrophies() {
-  const rated = watched().filter(m => avgOf(m) != null && m.watchedAt);
+  const rated = watched().filter(m => avgOf(m) != null && m.watched_at);
   if (!rated.length) return [];
-  const first = Math.min(...rated.map(m => m.watchedAt));
-  const now = Date.now();
-  const out = [];
+  const first = Math.min(...rated.map(m => ts(m.watched_at))), now = Date.now(), out = [];
   ['week', 'month', 'year'].forEach(type => {
     for (let off = 0; off > -600; off--) {
       const r = periodRange(type, off);
       if (r.end <= first) break;
-      if (r.end > now) continue;            // not finished yet
+      if (r.end > now) continue;
       const w = winnerOf(r);
       if (w) out.push({ type, range: r, w });
     }
@@ -792,207 +902,299 @@ function allTrophies() {
 }
 const CUPS = { week: '🏅', month: '🏆', year: '👑' };
 const KIND = { week: 'Best taste of the week', month: 'Best taste of the month', year: 'Best taste of the year' };
+function trophyCounts(all = allTrophies()) {
+  const counts = {};
+  all.forEach(t => { const c = counts[t.w.id] ||= { week: 0, month: 0, year: 0 }; c[t.type]++; });
+  return counts;
+}
 function renderTrophies() {
   const all = allTrophies();
   $('#champs').innerHTML = ['week', 'month', 'year'].map(type => {
     const last = all.find(t => t.type === type);
     const live = winnerOf(periodRange(type, 0));
-    const leading = live ? `<div class="leading">${avatar(live.p.id)} <span><b>${esc(live.p.name)}</b> is leading ${type === 'week' ? 'this week' : type === 'month' ? 'this month' : 'this year'} · ${fmt(live.avg)}</span></div>` : `<div class="leading">No rated movies ${type === 'week' ? 'this week' : type === 'month' ? 'this month' : 'this year'} yet</div>`;
+    const when = { week: 'this week', month: 'this month', year: 'this year' }[type];
+    const leading = live ? `<div class="leading">${avatar(live.id)} <span><b>${esc(uname(live.id))}</b> is leading ${when} · ${fmt(live.avg)}</span></div>` : `<div class="leading">No rated movies ${when} yet</div>`;
     if (!last) return `<div class="champ empty-champ"><div class="kind">${KIND[type]}</div><div class="cup">${CUPS[type]}</div><div class="cname muted">Not awarded yet</div><div class="cperiod">Handed out when the ${type} ends</div>${leading}</div>`;
-    return `<div class="champ">
-      <div class="kind">${KIND[type]}</div>
-      <div class="cup">${CUPS[type]}</div>
-      ${avatar(last.w.p.id, 'lg')}
-      <div class="cname">${esc(last.w.p.name)}</div>
-      <div class="cperiod">${esc(last.range.label)}</div>
-      <div class="cval">${fmt(last.w.avg)} avg · ${last.w.count} movie${last.w.count === 1 ? '' : 's'}${last.w.best ? ' · best: ' + esc(last.w.best.m.title) : ''}</div>
-      ${leading}
-    </div>`;
+    return `<a class="champ" href="#profile/${esc(last.w.id)}"><div class="kind">${KIND[type]}</div><div class="cup">${CUPS[type]}</div>${avatar(last.w.id, 'lg')}
+      <div class="cname">${esc(uname(last.w.id))}</div><div class="cperiod">${esc(last.range.label)}</div>
+      <div class="cval">${fmt(last.w.avg)} avg · ${last.w.count} movie${last.w.count === 1 ? '' : 's'}${last.w.best ? ' · best: ' + esc(last.w.best.m.title) : ''}</div>${leading}</a>`;
   }).join('');
-
-  const counts = {};
-  all.forEach(t => { const c = counts[t.w.p.id] ||= { week: 0, month: 0, year: 0 }; c[t.type]++; });
-  const people = state.people.filter(p => counts[p.id])
-    .sort((a, b) => { const A = counts[a.id], B = counts[b.id]; return B.year - A.year || B.month - A.month || B.week - A.week; });
-  $('#cabinet').innerHTML = people.length ? people.map(p => {
-    const c = counts[p.id];
-    return `<div class="cab-row">${avatar(p.id)}<div class="name">${esc(p.name)}</div><div class="cab-count">
-      ${c.year ? `<span class="y">👑 ${c.year}</span>` : ''}${c.month ? `<span>🏆 ${c.month}</span>` : ''}${c.week ? `<span>🏅 ${c.week}</span>` : ''}</div></div>`;
-  }).join('') : `<p class="muted small">Empty for now. The first trophy is handed out when the first week with rated movies ends.</p>`;
-
-  $('#hallOfFame').innerHTML = all.length ? all.map(t => `
-    <div class="hof-row">
-      <div class="ic">${CUPS[t.type]}</div>
-      <div><div class="t">${esc(t.w.p.name)}</div><div class="s">${KIND[t.type].replace('Best taste of the ', 'Best of the ')} · ${esc(t.range.label)}</div></div>
-      <div class="v">${fmt(t.w.avg)}</div>
-    </div>`).join('') : `<p class="muted small">No trophies yet.</p>`;
+  const counts = trophyCounts(all);
+  const ppl = S.users.filter(u => counts[u.id]).sort((a, b) => { const A = counts[a.id], B = counts[b.id]; return B.year - A.year || B.month - A.month || B.week - A.week; });
+  $('#cabinet').innerHTML = ppl.length ? ppl.map(u => { const c = counts[u.id]; return `<div class="cab-row">${ulink(u.id, true)}<div class="cab-count">${c.year ? `<span class="y">👑 ${c.year}</span>` : ''}${c.month ? `<span>🏆 ${c.month}</span>` : ''}${c.week ? `<span>🏅 ${c.week}</span>` : ''}</div></div>`; }).join('')
+    : `<p class="muted small">Empty for now. The first trophy is handed out when the first week with rated movies ends.</p>`;
+  $('#hallOfFame').innerHTML = all.length ? all.map(t => `<div class="hof-row"><div class="ic">${CUPS[t.type]}</div><div>${ulink(t.w.id)}<div class="s">${KIND[t.type].replace('Best taste of the ', 'Best of the ')} · ${esc(t.range.label)}</div></div><div class="v">${fmt(t.w.avg)}</div></div>`).join('') : `<p class="muted small">No trophies yet.</p>`;
 }
 
-/* ---------- Crew ---------- */
+/* ---------- crew ---------- */
 function renderCrew() {
-  const el = $('#crewList');
-  if (!state.people.length) { el.innerHTML = `<p class="muted small">No one yet. Add your friends — anyone who recommends or rates movies.</p>`; return; }
-  const n = state.people.length;
-  el.innerHTML = state.people.map((p, i) => {
-    const recs = state.movies.filter(m => m.by === p.id).length;
-    return `<div class="crew-row" data-pid="${p.id}" draggable="true">
-      <span class="drag-handle" title="Drag to reorder">⠿</span>
-      <button class="pfp-btn" data-photo title="Change picture">${avatar(p.id)}</button>
-      <div class="name"><input value="${esc(p.name)}" data-rename></div>
-      <span class="muted small">${recs} pick${recs === 1 ? '' : 's'}</span>
-      ${p.photo ? '<button class="icon-btn" data-unphoto title="Remove picture">✕ pic</button>' : ''}
-      <div class="move-btns"><button data-move="-1" ${i === 0 ? 'disabled' : ''} title="Move up">▲</button><button data-move="1" ${i === n - 1 ? 'disabled' : ''} title="Move down">▼</button></div>
-      <button class="btn sm ghost" data-del-person>Remove</button>
+  const counts = trophyCounts();
+  $('#crewGrid').innerHTML = S.users.map((u, i) => {
+    const st = statsFor(u.id), recs = S.items.filter(m => m.recommended_by === u.id).length, c = counts[u.id];
+    return `<div class="crew-card${u.id === S.me.id ? ' me' : ''}">
+      <a class="crew-link" href="#profile/${esc(u.id)}">
+        ${avatar(u.id, 'xl')}
+        <div class="crew-name">${esc(u.display_name)}${u.role === 'admin' ? ' <span class="role-badge">Admin</span>' : ''}</div>
+        ${u.username ? `<div class="muted small">@${esc(u.username)}</div>` : ''}
+        <div class="crew-stats"><span><b>${recs}</b> picks</span><span><b>${st.avg == null ? '—' : fmt(st.avg)}</b> avg</span>${c ? `<span>${c.year ? '👑' + c.year + ' ' : ''}${c.month ? '🏆' + c.month + ' ' : ''}${c.week ? '🏅' + c.week : ''}</span>` : ''}</div>
+      </a>
+      ${isAdmin() ? `<div class="move-btns h"><button data-move="-1" data-uid="${esc(u.id)}" ${i === 0 ? 'disabled' : ''} title="Move left">◀</button><button data-move="1" data-uid="${esc(u.id)}" ${i === S.users.length - 1 ? 'disabled' : ''} title="Move right">▶</button></div>` : ''}
     </div>`;
   }).join('');
+  $('#setSound').checked = local.sound; $('#setConfetti').checked = local.confetti; $('#setSelf').checked = local.ignoreSelf;
+  const legacy = safeJSON(lsGet(LEGACY_KEY));
+  const hasLegacy = isAdmin() && legacy && Array.isArray(legacy.movies) && legacy.movies.length && !lsGet('mn.legacyDone');
+  $('#legacyCard').classList.toggle('hidden', !hasLegacy);
+  if (hasLegacy) $('#legacyText').textContent = `This browser still has ${legacy.movies.length} movies and ${legacy.people?.length || 0} people from the old version of the site (before accounts).`;
 }
-function movePerson(id, toIndex) {
-  const from = state.people.findIndex(p => p.id === id);
-  if (from < 0) return;
-  const [p] = state.people.splice(from, 1);
-  state.people.splice(Math.max(0, Math.min(state.people.length, toIndex)), 0, p);
-  save(); renderAll();
-}
-let photoFor = null;
-function resizeImage(file, size = 192) {
-  return new Promise((res, rej) => {
-    const img = new Image();
-    img.onload = () => {
-      const c = document.createElement('canvas'); c.width = c.height = size;
-      const k = Math.max(size / img.width, size / img.height);
-      const w = img.width * k, h = img.height * k;
-      c.getContext('2d').drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
-      URL.revokeObjectURL(img.src);
-      res(c.toDataURL('image/jpeg', 0.85));
-    };
-    img.onerror = rej;
-    img.src = URL.createObjectURL(file);
-  });
-}
-$('#photoInput').addEventListener('change', async e => {
-  const f = e.target.files[0]; e.target.value = '';
-  const p = person(photoFor);
-  if (!f || !p) return;
-  try { p.photo = await resizeImage(f); save(); renderAll(); toast(`New picture for ${p.name}`); }
-  catch (err) { toast("Couldn't read that image"); }
-});
-// drag & drop reorder
-let dragId = null;
-$('#crewList').addEventListener('dragstart', e => {
-  const row = e.target.closest('.crew-row'); if (!row || e.target.matches('input')) { e.preventDefault(); return; }
-  dragId = row.dataset.pid; row.classList.add('dragging');
-  e.dataTransfer.effectAllowed = 'move';
-  try { e.dataTransfer.setData('text/plain', dragId); } catch (_) {}
-});
-$('#crewList').addEventListener('dragover', e => {
-  const row = e.target.closest('.crew-row'); if (!row || !dragId) return;
+$('#crewGrid').addEventListener('click', e => {
+  const b = e.target.closest('[data-move]'); if (!b) return;
   e.preventDefault();
-  $$('.crew-row.drop-target').forEach(r => r.classList.remove('drop-target'));
-  if (row.dataset.pid !== dragId) row.classList.add('drop-target');
+  const ids = S.users.map(u => u.id), i = ids.indexOf(b.dataset.uid), j = i + +b.dataset.move;
+  if (j < 0 || j >= ids.length) return;
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  act('users.reorder', { ids }).catch(() => {});
 });
-$('#crewList').addEventListener('drop', e => {
-  const row = e.target.closest('.crew-row'); if (!row || !dragId) return;
-  e.preventDefault();
-  const to = state.people.findIndex(p => p.id === row.dataset.pid);
-  const id = dragId; dragId = null;
-  if (id !== row.dataset.pid) movePerson(id, to);
-});
-$('#crewList').addEventListener('dragend', () => { dragId = null; $$('.crew-row').forEach(r => r.classList.remove('dragging', 'drop-target')); });
-$('#addPerson').addEventListener('submit', e => {
-  e.preventDefault();
-  const name = $('#personName').value.trim();
-  if (!name) return;
-  if (personByName(name, false)) { toast(`${name} is already in the crew`); return; }
-  personByName(name);
-  save(); $('#personName').value = ''; renderAll(); toast(`${name} joined the crew`);
-});
-$('#crewList').addEventListener('change', e => {
-  if (!e.target.matches('[data-rename]')) return;
-  const p = person(e.target.closest('[data-pid]').dataset.pid);
-  const v = e.target.value.trim();
-  if (v) { p.name = v; save(); renderAll(); } else e.target.value = p.name;
-});
-$('#crewList').addEventListener('click', async e => {
-  const row = e.target.closest('[data-pid]'); if (!row) return;
-  const pid = row.dataset.pid;
-  if (e.target.closest('[data-photo]')) { photoFor = pid; $('#photoInput').click(); return; }
-  if (e.target.closest('[data-unphoto]')) { delete person(pid).photo; save(); renderAll(); return; }
-  const mv = e.target.closest('[data-move]');
-  if (mv) { movePerson(pid, state.people.findIndex(p => p.id === pid) + +mv.dataset.move); return; }
-  if (!e.target.matches('[data-del-person]')) return;
-  const p = person(pid);
-  if (!await confirmBox(`Remove ${p.name}?`, `Their picks stay on the list (as “Nobody”) and their ratings are removed.`, 'Remove')) return;
-  state.people = state.people.filter(x => x.id !== p.id);
-  state.movies.forEach(m => { if (m.by === p.id) m.by = ''; if (m.ratings) delete m.ratings[p.id]; });
-  save(); renderAll();
-});
-
-// settings
 const settingMap = { setSound: 'sound', setConfetti: 'confetti', setSelf: 'ignoreSelf' };
-Object.entries(settingMap).forEach(([id, key]) => {
-  $('#' + id).addEventListener('change', e => { state.settings[key] = e.target.checked; save(); renderAll(); });
+Object.entries(settingMap).forEach(([id, key]) => $('#' + id).addEventListener('change', e => { local[key] = e.target.checked; saveLocal(); renderAll(); }));
+$('#legacyBtn').addEventListener('click', async () => {
+  const legacy = safeJSON(lsGet(LEGACY_KEY)); if (!legacy) return;
+  if (!await confirmBox('Import old data?', `${legacy.movies.length} movies and ${legacy.people?.length || 0} people will be added to the cloud. People get member accounts with their name as username (you can change it). You can undo this from the Log.`, 'Import', false)) return;
+  try { await act('import.legacy', { movies: legacy.movies, people: legacy.people || [] }); lsSet('mn.legacyDone', '1'); toast('Imported! 🎉'); } catch (e) {}
 });
 
-// backup
-$('#exportBtn').addEventListener('click', () => {
-  const blob = new Blob([JSON.stringify({ app: 'movie-night', version: 1, exportedAt: new Date().toISOString(), ...state }, null, 2)], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `movie-night-backup-${new Date().toISOString().slice(0, 10)}.json`;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast('Backup downloaded');
-});
-$('#importFile').addEventListener('change', async e => {
-  const f = e.target.files[0]; e.target.value = '';
-  if (!f) return;
+/* new user (admin) */
+let nuRole = 'member';
+function openNewUser() {
+  if (!isAdmin()) return;
+  ['#nuUser', '#nuName', '#nuAvatar', '#nuPass'].forEach(s => $(s).value = '');
+  setRolePick('#nuRole', 'member'); nuRole = 'member'; updateNuRole();
+  openModal('newUser'); setTimeout(() => $('#nuUser').focus(), 50);
+}
+function setRolePick(sel, role) { $$(sel + ' button').forEach(b => b.classList.toggle('active', b.dataset.role === role)); }
+function updateNuRole() {
+  $('#nuPassWrap').classList.toggle('hidden', nuRole !== 'admin');
+  $('#nuRoleHelp').textContent = nuRole === 'admin'
+    ? 'Admins log in with username + password and can add, edit and remove people, movies and everything else.'
+    : 'Members log in with just their username and can add, recommend, spin, watch and rate.';
+}
+$('#nuRole').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; nuRole = b.dataset.role; setRolePick('#nuRole', nuRole); updateNuRole(); });
+$('#nuUser').addEventListener('input', () => { if (!$('#nuName').dataset.touched) $('#nuName').value = $('#nuUser').value.trim().replace(/^./, c => c.toUpperCase()); });
+$('#nuName').addEventListener('input', () => { $('#nuName').dataset.touched = '1'; });
+$('#nuForm').addEventListener('submit', async e => {
+  e.preventDefault();
   try {
-    const d = JSON.parse(await f.text());
-    if (!Array.isArray(d.movies) || !Array.isArray(d.people)) throw new Error();
-    if (!await confirmBox('Load this backup?', `It has ${d.movies.length} movies and ${d.people.length} people. It will replace what's in this browser.`, 'Load backup')) return;
-    state = { ...blank(), movies: d.movies, people: d.people, settings: { ...blank().settings, ...(d.settings || {}) }, lastBy: d.lastBy || '' };
-    skipped.clear(); save(); renderAll(); toast('Backup loaded');
-  } catch (err) { toast("That file isn't a Movie Night backup"); }
-});
-$('#resetAll').addEventListener('click', async () => {
-  if (!await confirmBox('Delete everything?', 'All movies, ratings and people in this browser will be erased. Download a backup first if you want to keep them.', 'Delete everything')) return;
-  state = blank(); skipped.clear(); save(); renderAll(); toast('Everything deleted');
+    const username = $('#nuUser').value.trim();
+    await act('user.create', { username, display_name: $('#nuName').value, avatar_url: $('#nuAvatar').value, role: nuRole, password: nuRole === 'admin' ? $('#nuPass').value : undefined });
+    delete $('#nuName').dataset.touched;
+    closeModal('newUser');
+    toast(`Added! They log in with “${username.toLowerCase()}”${nuRole === 'admin' ? ' + the password you set' : ''}`);
+  } catch (err) {}
 });
 
-/* ---------- Render ---------- */
-function renderAll({ keepEntries = false } = {}) {
-  // drop skipped ids that are no longer in the pool
-  skipped.forEach(id => { if (!pool().some(m => m.id === id)) skipped.delete(id); });
+/* ---------- profile ---------- */
+function renderProfile() {
+  const u = user(profileId);
+  const el = $('#profile');
+  if (!u) { el.innerHTML = `<div class="empty"><b>Not found</b>This person isn't in the crew anymore.</div>`; return; }
+  const st = statsFor(u.id);
+  const given = watched().map(m => m.ratings?.[u.id]).filter(v => v > 0);
+  const givenAvg = given.length ? given.reduce((a, b) => a + b, 0) / given.length : null;
+  const counts = trophyCounts()[u.id] || { week: 0, month: 0, year: 0 };
+  const trophies = allTrophies().filter(t => t.w.id === u.id);
+  const onWheel = pool().filter(m => m.recommended_by === u.id);
+  const cols = S.collections.filter(c => c.recommended_by === u.id);
+  const watchedPicks = watched().filter(m => m.recommended_by === u.id);
+  const canEditProfile = isAdmin() || u.id === S.me.id;
+  const critic = givenAvg == null ? '' : givenAvg >= 8 ? 'Generous critic' : givenAvg >= 6.5 ? 'Fair critic' : 'Tough critic';
+  el.innerHTML = `
+    <div class="profile-hero" style="--c:${esc(u.color || '#f2c46d')}">
+      ${avatar(u.id, 'xxl')}
+      <div class="ph-info">
+        <h1>${esc(u.display_name)}</h1>
+        <div class="ph-meta">${u.role === 'admin' ? '<span class="role-badge">Admin</span>' : '<span class="role-badge member">Member</span>'}${u.username ? `<span class="muted">@${esc(u.username)}</span>` : ''}<span class="muted">Joined ${dateStr(u.created_at)}</span></div>
+        ${u.bio ? `<p class="ph-bio">${esc(u.bio)}</p>` : ''}
+        <div class="ph-trophies">${counts.year ? `<span class="tro y">👑 ${counts.year}</span>` : ''}${counts.month ? `<span class="tro">🏆 ${counts.month}</span>` : ''}${counts.week ? `<span class="tro">🏅 ${counts.week}</span>` : ''}</div>
+      </div>
+      ${canEditProfile ? `<button class="btn ghost" id="editProfileBtn">✏️ Edit${u.id === S.me.id ? ' my profile' : ''}</button>` : ''}
+    </div>
+    <div class="stat-row">
+      <div class="stat"><b>${st.avg == null ? '—' : fmt(st.avg)}</b><span>avg rating of their picks</span></div>
+      <div class="stat"><b>${fmt(st.total)}</b><span>total points</span></div>
+      <div class="stat"><b>${watchedPicks.length}</b><span>picks watched</span></div>
+      <div class="stat"><b>${onWheel.length + cols.length}</b><span>on the wheel now</span></div>
+      <div class="stat"><b>${givenAvg == null ? '—' : fmt(givenAvg)}</b><span>avg score they give${critic ? ` · ${critic}` : ''}</span></div>
+    </div>
+    <div class="profile-grid">
+      <div class="card chart-card">
+        <h3>Their picks, rated</h3>
+        ${watchedPicks.some(m => avgOf(m) != null) ? '<div class="chart-wrap"><canvas id="profileChart"></canvas></div>' : '<p class="muted small">No rated picks yet.</p>'}
+      </div>
+      <div class="card">
+        <h3>Trophies</h3>
+        ${trophies.length ? `<div class="hof">${trophies.map(t => `<div class="hof-row"><div class="ic">${CUPS[t.type]}</div><div><div class="t">${KIND[t.type]}</div><div class="s">${esc(t.range.label)}</div></div><div class="v">${fmt(t.w.avg)}</div></div>`).join('')}</div>` : '<p class="muted small">No trophies yet — recommend something great!</p>'}
+      </div>
+    </div>
+    <h3 class="section-title">On the wheel</h3>
+    <div class="movie-list">${onWheel.length || cols.length ? onWheel.map(m => movieRow(m)).join('') + cols.map(c => `<div class="movie"><div class="poster sm">${c.poster_url ? img(c.poster_url, 'poster-img') : ''}<span class="poster-fallback">📚</span></div><div class="movie-main"><div class="movie-title">📚 ${esc(c.name)}</div><div class="movie-sub muted">${colItems(c.id).filter(m => m.status === 'watched').length} of ${colItems(c.id).length} watched</div></div><div class="movie-actions"><a class="btn sm ghost" href="#list">View</a></div></div>`).join('') : '<p class="muted small">Nothing right now.</p>'}</div>
+    <h3 class="section-title">Watched picks</h3>
+    <div class="movie-list">${watchedPicks.length ? watchedPicks.map(m => movieRow(m, { mode: 'history' })).join('') : '<p class="muted small">None yet.</p>'}</div>`;
+  const ch = $('#profileChart');
+  if (ch) {
+    const list = watchedPicks.slice().reverse().filter(m => avgOf(m) != null);
+    barChart('profile', ch, list.map(m => m.title.length > 16 ? m.title.slice(0, 15) + '…' : m.title), list.map(m => +avgOf(m).toFixed(2)), list.map(() => u.color || '#f2c46d'),
+      { max: 10, title: i => list[i].title, label: (v, i) => `${fmt(v)} / 10 · ${dateStr(list[i].watched_at)}` });
+  }
+  $('#editProfileBtn')?.addEventListener('click', () => openProfileEdit(u.id));
+}
 
-  $('#peopleList').innerHTML = state.people.map(p => `<option value="${esc(p.name)}">`).join('');
-  $('#poolCount').textContent = pool().length;
-  $('#entryCount').textContent = pool().length;
-  if (!keepEntries && document.activeElement !== entriesEl) entriesEl.value = entriesText();
-  if (!$('#qaBy').value) $('#qaBy').value = state.lastBy || '';
+let peId = null, peRole = 'member', peColor = null;
+function openProfileEdit(id) {
+  const u = user(id); if (!u) return;
+  peId = id; peRole = u.role; peColor = u.color || COLORS[0];
+  const self = id === S.me.id;
+  $('#peHead').textContent = self ? 'Edit my profile' : `Edit ${u.display_name}`;
+  $('#peName').value = u.display_name; $('#peAvatar').value = u.avatar_url || ''; $('#peBio').value = u.bio || '';
+  $('#peColors').innerHTML = COLORS.map(c => `<button type="button" class="sw${c === peColor ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('');
+  $('#peAdmin').classList.toggle('hidden', !isAdmin());
+  $('#peUser').value = u.username || '';
+  setRolePick('#peRole', peRole); $('#pePass').value = ''; updatePeRole(u);
+  $('#peSelfPw').classList.toggle('hidden', !(self && isAdmin()));
+  $('#peMyPass').value = '';
+  $('#peDelete').classList.toggle('hidden', !isAdmin() || self);
+  updatePeAvatar();
+  openModal('profileEdit');
+}
+function updatePeRole(u = user(peId)) {
+  const becomingAdmin = peRole === 'admin' && u.role !== 'admin';
+  const resetAdmin = peRole === 'admin' && u.role === 'admin' && u.id !== S.me.id;
+  $('#pePassWrap').classList.toggle('hidden', !(becomingAdmin || resetAdmin));
+  $('#pePassLabel').textContent = becomingAdmin ? 'Password for them (needed to become admin)' : 'Reset their password (leave empty to keep)';
+}
+function updatePeAvatar() {
+  const v = $('#peAvatar').value.trim(), name = $('#peName').value || '?';
+  $('#peAvatarSlot').innerHTML = `<span class="avatar xl" style="--c:${esc(peColor)}"><b>${esc(initials(name))}</b>${/^https?:\/\//.test(v) ? img(v, 'av-img') : ''}</span>`;
+}
+['#peAvatar', '#peName'].forEach(s => $(s).addEventListener('input', updatePeAvatar));
+$('#peColors').addEventListener('click', e => { const b = e.target.closest('[data-c]'); if (!b) return; peColor = b.dataset.c; $$('#peColors .sw').forEach(x => x.classList.toggle('on', x === b)); updatePeAvatar(); });
+$('#peRole').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; peRole = b.dataset.role; setRolePick('#peRole', peRole); updatePeRole(); });
+$('#peForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const u = user(peId); if (!u) return;
+  try {
+    const fields = { display_name: $('#peName').value, avatar_url: $('#peAvatar').value, bio: $('#peBio').value, color: peColor };
+    if (isAdmin() && $('#peUser').value.trim() && $('#peUser').value.trim().toLowerCase() !== (u.username || '')) fields.username = $('#peUser').value;
+    await act('user.update', { id: u.id, fields });
+    if (isAdmin() && peRole !== u.role) {
+      if (u.id === S.me.id && peRole === 'member' && !await confirmBox('Stop being an admin?', "You'll lose admin powers and log in with just your username from now on.", 'Yes, make me a member')) { closeModal('profileEdit'); return; }
+      await act('user.setRole', { id: u.id, role: peRole, password: $('#pePass').value || undefined });
+    } else if (isAdmin() && u.role === 'admin' && u.id !== S.me.id && $('#pePass').value) {
+      await act('user.setPassword', { id: u.id, password: $('#pePass').value });
+    }
+    if ($('#peMyPass').value && u.id === S.me.id) await act('user.setPassword', { id: u.id, password: $('#peMyPass').value });
+    closeModal('profileEdit'); toast('Profile saved');
+  } catch (err) {}
+});
+$('#peDelete').addEventListener('click', async () => {
+  const u = user(peId); if (!u) return;
+  if (!await confirmBox(`Remove ${u.display_name}?`, 'They can’t log in anymore. Their picks and ratings stay. You can undo this from the Log.', 'Remove')) return;
+  try { await act('user.delete', { id: u.id }); closeModal('profileEdit'); location.hash = '#crew'; toast('Removed'); } catch (e) {}
+});
 
-  const sk = pool().filter(m => skipped.has(m.id));
+/* ---------- log + undo/redo ---------- */
+function canUndo(l) { return l.undoable && (isAdmin() || l.user_id === S.me.id); }
+const myUndo = () => S.log.find(l => l.user_id === S.me.id && l.undoable && !l.reverted);
+const myRedo = () => S.log.filter(l => l.reverted && l.reverted_by === S.me.id && canUndo(l)).sort((a, b) => ts(b.reverted_at) - ts(a.reverted_at))[0];
+async function revert(l, mode) {
+  try {
+    let d = await act(mode === 'redo' ? 'log.redo' : 'log.revert', { id: l.id }, { quiet: false });
+    if (d.conflict) {
+      if (!await confirmBox('Things changed since then', `Someone changed the same thing after “${l.summary}”. ${mode === 'redo' ? 'Redo' : 'Undo'} anyway? Their newer change will be overwritten.`, mode === 'redo' ? 'Redo anyway' : 'Undo anyway')) return;
+      d = await act(mode === 'redo' ? 'log.redo' : 'log.revert', { id: l.id, force: true });
+    }
+    toast(`${mode === 'redo' ? 'Redone' : 'Undone'}: ${l.summary}`);
+  } catch (e) {}
+}
+function undo() { const l = myUndo(); if (!l) { toast('Nothing of yours to undo'); return; } revert(l, 'undo'); }
+function redo() { const l = myRedo(); if (!l) { toast('Nothing to redo'); return; } revert(l, 'redo'); }
+$('#undoBtn').addEventListener('click', undo);
+$('#redoBtn').addEventListener('click', redo);
+function renderLog() {
+  const sel = $('#logFilter'), cur = sel.value || 'all';
+  sel.innerHTML = `<option value="all">Everyone</option><option value="me">Only me</option>` + S.users.map(u => `<option value="${esc(u.id)}">${esc(u.display_name)}</option>`).join('');
+  sel.value = [...sel.options].some(o => o.value === cur) ? cur : 'all';
+  const f = sel.value;
+  const list = S.log.filter(l => f === 'all' || (f === 'me' ? l.user_id === S.me.id : l.user_id === f));
+  let lastDay = '';
+  $('#logList').innerHTML = list.length ? list.map(l => {
+    const day = new Date(ts(l.at)).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+    const head = day !== lastDay ? `<div class="log-day">${esc(day)}</div>` : ''; lastDay = day;
+    const btn = canUndo(l) ? (l.reverted ? `<button class="btn sm ghost" data-redo="${l.id}">↷ Redo</button>` : `<button class="btn sm ghost" data-undo="${l.id}">↶ Undo</button>`) : '';
+    return `${head}<div class="log-row${l.reverted ? ' reverted' : ''}">
+      ${avatar(l.user_id)}
+      <div class="log-main"><div><b>${esc(uname(l.user_id))}</b> ${esc(l.summary)}</div>
+      <div class="muted small">${new Date(ts(l.at)).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })} · ${ago(l.at)}${l.reverted ? ` · <span class="undone">undone by ${esc(uname(l.reverted_by))}</span>` : ''}</div></div>
+      ${btn}</div>`;
+  }).join('') : `<div class="empty"><b>No activity yet</b>Changes show up here as people use the site.</div>`;
+}
+$('#logFilter').addEventListener('change', renderLog);
+$('#logList').addEventListener('click', e => {
+  const u = e.target.closest('[data-undo]'), r = e.target.closest('[data-redo]');
+  const l = S.log.find(x => x.id === +(u?.dataset.undo || r?.dataset.redo));
+  if (l) revert(l, u ? 'undo' : 'redo');
+});
+
+/* ---------- render ---------- */
+function renderHeader() {
+  const me = S.me; if (!me) return;
+  $('#meBtn').innerHTML = avatar(me.id);
+  $('#ddHead').innerHTML = `${avatar(me.id)}<div><b>${esc(me.display_name)}</b><div class="muted small">${me.role === 'admin' ? 'Admin' : 'Member'}${me.username ? ' · @' + esc(me.username) : ''}</div></div>`;
+  $('#ddProfile').href = '#profile/' + me.id;
+  $('#poolCount').textContent = wheelEntries().length + skipped.size;
+  document.body.classList.toggle('is-admin', isAdmin());
+  $('#undoBtn').disabled = !myUndo(); $('#redoBtn').disabled = !myRedo();
+  const u = myUndo(), r = myRedo();
+  $('#undoBtn').title = u ? `Undo: ${u.summary} (Ctrl+Z)` : 'Nothing to undo';
+  $('#redoBtn').title = r ? `Redo: ${r.summary} (Ctrl+Shift+Z)` : 'Nothing to redo';
+}
+function renderWheelSide() {
+  // drop skipped entries that are gone
+  const valid = new Set([...pool().map(m => m.id), ...S.collections.map(c => 'c:' + c.id)]);
+  skipped.forEach(id => { if (!valid.has(id)) skipped.delete(id); });
+  fillUserSelect($('#qaBy'), $('#qaBy').options.length ? $('#qaBy').value : S.me.id, { none: true });
+  fillColSelect($('#qaCol'), $('#qaCol').value);
+  $('#entryCount').textContent = wheelEntries().length;
+  if (document.activeElement !== entriesEl && !entriesDirty) entriesEl.value = entriesText();
+  const colsOn = S.collections.filter(c => c.on_wheel && nextOf(c.id));
+  $('#colChips').innerHTML = colsOn.length ? `<div class="muted small">Also on the wheel:</div>` + colsOn.map(c => `<a href="#list" class="chip col-chip${skipped.has('c:' + c.id) ? ' off' : ''}">📚 ${esc(c.name)} · next: ${esc(nextOf(c.id).title)}</a>`).join('') : '';
+  const sk = [...pool().filter(m => skipped.has(m.id)).map(m => m.title), ...S.collections.filter(c => skipped.has('c:' + c.id)).map(c => '📚 ' + c.name)];
   $('#skippedBox').classList.toggle('hidden', !sk.length);
-  $('#skippedChips').innerHTML = sk.map(m => `<span class="chip">${esc(m.title)}</span>`).join('');
-
+  $('#skippedChips').innerHTML = sk.map(t => `<span class="chip">${esc(t)}</span>`).join('');
   const last = watched()[0];
   $('#lastWatched').innerHTML = last
-    ? `<div class="last-row"><div><b>${esc(last.title)}</b><div class="muted small">by ${esc(personName(last.by))}</div></div>
-       ${avgOf(last) != null ? `<div class="score" style="font-size:26px;min-width:0">${fmt(avgOf(last))}</div>` : `<button class="btn sm gold" data-rate-last="${last.id}">Rate it</button>`}</div>`
+    ? `<div class="last-row">${poster(last.poster_url || (last.collection_id && col(last.collection_id)?.poster_url), last.title, 'poster xs')}<div class="grow"><b>${esc(last.title)}</b><div class="muted small">by ${esc(uname(last.recommended_by))} · ${ago(last.watched_at)}</div></div>
+       ${avgOf(last) != null ? `<div class="score sm">${fmt(avgOf(last))}</div>` : `<button class="btn sm gold" data-rate-last="${esc(last.id)}">Rate it</button>`}</div>`
     : 'Nothing yet — spin it!';
-
-  Object.entries(settingMap).forEach(([id, key]) => { $('#' + id).checked = !!state.settings[key]; });
-
-  drawWheel(); renderList(); renderHistory(); renderCrew();
-  if ($('#view-board').classList.contains('active')) renderBoard();
-  if ($('#view-trophies').classList.contains('active')) renderTrophies();
+  if (!spinning) drawWheel();
 }
 $('#lastWatched').addEventListener('click', e => { const b = e.target.closest('[data-rate-last]'); if (b) openWatch(b.dataset.rateLast, 'rate'); });
+function renderView() {
+  if (!S.me) return;
+  if (view === 'wheel') renderWheelSide();
+  else if (view === 'list') renderList();
+  else if (view === 'history') renderHistory();
+  else if (view === 'board') renderBoard();
+  else if (view === 'trophies') renderTrophies();
+  else if (view === 'crew') renderCrew();
+  else if (view === 'profile') renderProfile();
+  else if (view === 'log') renderLog();
+}
+function renderAll() {
+  if (!S.me) return;
+  renderHeader();
+  renderView();
+}
+document.fonts?.ready.then(() => { if (S.me && view === 'wheel') drawWheel(); });
 
-window.addEventListener('storage', e => { if (e.key === KEY) { state = load(); renderAll(); } });
-document.fonts?.ready.then(drawWheel);
-
-renderAll();
-window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (['wheel', 'list', 'history', 'board', 'trophies', 'crew'].includes(v)) showView(v); });
-const startView = location.hash.slice(1);
-if (['wheel', 'list', 'history', 'board', 'trophies', 'crew'].includes(startView)) showView(startView);
+boot();
 })();

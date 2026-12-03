@@ -120,17 +120,17 @@ const publicUser = u => u && ({ id: u.id, username: u.username, display_name: u.
 
 /* ---------- state ---------- */
 async function version() { const { rows } = await pool.query(`SELECT v FROM mn_meta WHERE k='version'`); return Number(rows[0]?.v || 0); }
-async function fullState() {
+async function fullState(me) {
   const [v, users, items, cols, log] = await Promise.all([
     version(),
     pool.query('SELECT * FROM mn_users ORDER BY sort_order, created_at'),
     pool.query('SELECT * FROM mn_items ORDER BY sort_order, added_at'),
     pool.query('SELECT * FROM mn_collections ORDER BY sort_order, added_at'),
-    pool.query('SELECT id, at, user_id, kind, summary, reverted, reverted_by, reverted_at FROM mn_log ORDER BY id DESC LIMIT 400'),
+    pool.query('SELECT id, at, user_id, kind, summary, reverted, reverted_by, reverted_at, jsonb_array_length(changes) > 0 AS undoable FROM mn_log ORDER BY id DESC LIMIT 400'),
   ]);
   return {
     version: v,
-    users: users.rows.map(r => publicUser(normalizeRow(r))),
+    users: users.rows.map(r => { const u = publicUser(normalizeRow(r)); if (me && me.role !== 'admin' && u.id !== me.id) { delete u.username; delete u.has_password; } return u; }),
     items: items.rows.map(normalizeRow),
     collections: cols.rows.map(normalizeRow),
     log: log.rows.map(r => ({ ...normalizeRow(r), id: Number(r.id) })),
@@ -513,7 +513,7 @@ async function route(req) {
     const since = Number(url.searchParams.get('v') || 0);
     const v = await version();
     if (since && since === v) return json({ version: v, unchanged: true, me: publicUser(me) });
-    return json({ ...(await fullState()), me: publicUser(me) });
+    return json({ ...(await fullState(me)), me: publicUser(me) });
   }
 
   if (path === '/act' && req.method === 'POST') {
@@ -525,7 +525,7 @@ async function route(req) {
       if (r?.summary) await t.log(body.op.split('.')[0], r.summary);
       return r;
     });
-    return json({ ok: !result?.conflict, conflict: !!result?.conflict, id: result?.id || null, ...(await fullState()), me: publicUser(await getRow(pool, 'users', me.id) || me) });
+    return json({ ok: !result?.conflict, conflict: !!result?.conflict, id: result?.id || null, ...(await fullState(await getRow(pool, 'users', me.id) || me)), me: publicUser(await getRow(pool, 'users', me.id) || me) });
   }
 
   fail(404, 'Not found');
