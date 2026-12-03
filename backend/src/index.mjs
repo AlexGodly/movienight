@@ -1,0 +1,544 @@
+// Movie Night API — Neon Function
+import postgres from 'postgres';
+import crypto from 'node:crypto';
+
+const sqlc = postgres(process.env.DATABASE_URL, { max: 5, idle_timeout: 20, connect_timeout: 15, prepare: false, ssl: /localhost/.test(process.env.DATABASE_URL || '') ? false : 'require', onnotice: () => {} });
+const wrap = s => ({ query: async (text, params = []) => ({ rows: await s.unsafe(text, params) }) });
+const pool = wrap(sqlc);
+
+/* ---------- helpers ---------- */
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Max-Age': '86400',
+};
+const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json', ...CORS } });
+class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const fail = (status, msg) => { throw new HttpError(status, msg); };
+const uid = () => crypto.randomBytes(9).toString('base64url');
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+const clean = (v, max = 500) => (v == null ? null : String(v).trim().slice(0, max) || null);
+const cleanUrl = v => { const s = clean(v, 2000); if (!s) return null; return /^https?:\/\//i.test(s) ? s : fail(400, 'Picture links must start with http:// or https://'); };
+const normUser = u => String(u || '').trim().toLowerCase().replace(/\s+/g, '');
+const COLORS = ['#f2c46d', '#ff7a8a', '#7cc7ff', '#a98bff', '#5fd49a', '#ff9f5a', '#f78fe0', '#6ee7e0', '#d4e157', '#ffb3a7', '#9fb4ff', '#c7a17a'];
+
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const key = crypto.scryptSync(pw, salt, 64);
+  return `scrypt$${salt.toString('base64')}$${key.toString('base64')}`;
+}
+function checkPassword(pw, stored) {
+  if (!stored || !pw) return false;
+  const [, salt, key] = stored.split('$');
+  const got = crypto.scryptSync(pw, Buffer.from(salt, 'base64'), 64);
+  const want = Buffer.from(key, 'base64');
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+function validPassword(pw) {
+  if (!pw || String(pw).length < 6) fail(400, 'Password must be at least 6 characters');
+  return String(pw);
+}
+function validUsername(u) {
+  const n = normUser(u);
+  if (!/^[a-z0-9_.-]{2,24}$/.test(n)) fail(400, 'Usernames are 2–24 letters, numbers, dots, dashes or underscores');
+  return n;
+}
+
+// simple brute-force protection for password logins
+const failures = new Map();
+function throttle(key) {
+  const f = failures.get(key);
+  if (f && f.count >= 5 && Date.now() - f.at < 60_000) fail(429, 'Too many tries — wait a minute and try again');
+}
+function noteFail(key) { const f = failures.get(key) || { count: 0, at: 0 }; f.count++; f.at = Date.now(); failures.set(key, f); }
+
+/* ---------- generic row writes with undo info ---------- */
+const TABLES = {
+  users: { name: 'mn_users', cols: ['id', 'username', 'display_name', 'avatar_url', 'color', 'bio', 'role', 'password_hash', 'sort_order', 'created_at'] },
+  items: { name: 'mn_items', cols: ['id', 'title', 'year', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'series', 'status', 'collection_id', 'position', 'sort_order', 'ratings', 'added_by', 'added_at', 'watched_at'] },
+  collections: { name: 'mn_collections', cols: ['id', 'name', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'on_wheel', 'sort_order', 'added_by', 'added_at'] },
+};
+const stripSecret = (t, row) => { if (!row || t !== 'users') return row; const { password_hash, ...rest } = row; return rest; };
+
+async function getRow(c, t, id) {
+  const { rows } = await c.query(`SELECT * FROM ${TABLES[t].name} WHERE id = $1`, [id]);
+  return rows[0] ? normalizeRow(rows[0]) : null;
+}
+function normalizeRow(r) {
+  const o = {};
+  for (const [k, v] of Object.entries(r)) o[k] = v instanceof Date ? v.toISOString() : v;
+  return o;
+}
+// write row (null = delete). Only keys present are updated.
+async function rawWrite(c, t, id, row) {
+  const T = TABLES[t];
+  if (row == null) { await c.query(`DELETE FROM ${T.name} WHERE id = $1`, [id]); return; }
+  const keys = Object.keys(row).filter(k => T.cols.includes(k));
+  const vals = keys.map(k => (k === 'ratings' ? (row[k] || {}) : row[k]));
+  const updates = keys.filter(k => k !== 'id').map(k => `${k} = EXCLUDED.${k}`);
+  await c.query(
+    `INSERT INTO ${T.name} (${keys.join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')})
+     ON CONFLICT (id) DO ${updates.length ? 'UPDATE SET ' + updates.join(',') : 'NOTHING'}`, vals);
+}
+class Tx {
+  constructor(c, user) { this.c = c; this.user = user; this.changes = []; }
+  async set(t, id, patch) { // patch null = delete; object = merge into existing (or create)
+    const before = await getRow(this.c, t, id);
+    if (patch == null && !before) return null;
+    const next = patch == null ? null : { ...(before || {}), ...patch, id };
+    await rawWrite(this.c, t, id, next);
+    const after = patch == null ? null : await getRow(this.c, t, id);
+    this.changes.push({ t, id, before: stripSecret(t, before), after: stripSecret(t, after) });
+    return after;
+  }
+  async log(kind, summary) {
+    if (!this.changes.length) return;
+    await this.c.query('INSERT INTO mn_log (user_id, kind, summary, changes) VALUES ($1,$2,$3,$4)', [this.user?.id || null, kind, summary, this.changes]);
+  }
+}
+async function bump(c) { await c.query(`UPDATE mn_meta SET v = v + 1 WHERE k = 'version'`); }
+async function tx(fn) {
+  return sqlc.begin(async s => { const c = wrap(s); const r = await fn(c); await bump(c); return r; });
+}
+
+/* ---------- auth ---------- */
+async function authUser(req) {
+  const h = req.headers.get('authorization') || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : '';
+  if (!token) return null;
+  const { rows } = await pool.query(
+    `UPDATE mn_sessions s SET last_seen = now() FROM mn_users u WHERE s.token_hash = $1 AND u.id = s.user_id RETURNING u.*`, [sha(token)]);
+  return rows[0] ? normalizeRow(rows[0]) : null;
+}
+async function newSession(c, user, ua) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  await c.query('INSERT INTO mn_sessions (token_hash, user_id, user_agent) VALUES ($1,$2,$3)', [sha(token), user.id, clean(ua, 200)]);
+  return token;
+}
+const publicUser = u => u && ({ id: u.id, username: u.username, display_name: u.display_name, avatar_url: u.avatar_url, color: u.color, bio: u.bio, role: u.role, sort_order: u.sort_order, created_at: u.created_at, has_password: !!u.password_hash });
+
+/* ---------- state ---------- */
+async function version() { const { rows } = await pool.query(`SELECT v FROM mn_meta WHERE k='version'`); return Number(rows[0]?.v || 0); }
+async function fullState() {
+  const [v, users, items, cols, log] = await Promise.all([
+    version(),
+    pool.query('SELECT * FROM mn_users ORDER BY sort_order, created_at'),
+    pool.query('SELECT * FROM mn_items ORDER BY sort_order, added_at'),
+    pool.query('SELECT * FROM mn_collections ORDER BY sort_order, added_at'),
+    pool.query('SELECT id, at, user_id, kind, summary, reverted, reverted_by, reverted_at FROM mn_log ORDER BY id DESC LIMIT 400'),
+  ]);
+  return {
+    version: v,
+    users: users.rows.map(r => publicUser(normalizeRow(r))),
+    items: items.rows.map(normalizeRow),
+    collections: cols.rows.map(normalizeRow),
+    log: log.rows.map(r => ({ ...normalizeRow(r), id: Number(r.id) })),
+  };
+}
+
+/* ---------- actions ---------- */
+const isAdmin = u => u.role === 'admin';
+const needAdmin = u => { if (!isAdmin(u)) fail(403, 'Only admins can do that'); };
+async function maxOrder(c, table, where = '') { const { rows } = await c.query(`SELECT COALESCE(MAX(sort_order),0) m FROM ${table} ${where}`); return Number(rows[0].m); }
+async function userName(c, id) { if (!id) return 'nobody'; const { rows } = await c.query('SELECT display_name FROM mn_users WHERE id=$1', [id]); return rows[0]?.display_name || 'someone'; }
+async function canEditItem(c, u, item) { if (isAdmin(u)) return; if (item.added_by === u.id || item.recommended_by === u.id) return; fail(403, 'Only admins can change movies other people added'); }
+function itemFields(p) {
+  const o = {};
+  if ('title' in p) { o.title = clean(p.title, 200); if (!o.title) fail(400, 'A movie needs a title'); }
+  if ('year' in p) o.year = clean(p.year, 10);
+  if ('poster_url' in p) o.poster_url = cleanUrl(p.poster_url);
+  if ('note' in p) o.note = clean(p.note, 1000);
+  if ('recommended_by' in p) o.recommended_by = clean(p.recommended_by, 40);
+  for (const k of ['rec_seen', 'notify', 'series']) if (k in p) o[k] = !!p[k];
+  if ('collection_id' in p) o.collection_id = clean(p.collection_id, 40);
+  if ('position' in p) o.position = p.position == null ? null : Number(p.position) | 0;
+  return o;
+}
+function cleanRatings(r) {
+  const o = {};
+  for (const [k, v] of Object.entries(r || {})) { const n = Number(v); if (n > 0 && n <= 10) o[String(k).slice(0, 40)] = Math.round(n * 2) / 2; }
+  return o;
+}
+
+const ACTIONS = {
+  async 'item.add'(t, u, p) {
+    const f = itemFields({ recommended_by: u.id, ...p });
+    if (!f.title) fail(400, 'A movie needs a title');
+    const id = uid();
+    const order = await maxOrder(t.c, 'mn_items');
+    if (f.collection_id && f.position == null) {
+      const { rows } = await t.c.query('SELECT COALESCE(MAX(position),0)+1 n FROM mn_items WHERE collection_id=$1', [f.collection_id]);
+      f.position = rows[0].n;
+    }
+    await t.set('items', id, { ...f, status: 'pool', sort_order: order + 1, ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
+    return { summary: `added “${f.title}”${f.recommended_by !== u.id ? ` (recommended by ${await userName(t.c, f.recommended_by)})` : ''}`, id };
+  },
+  async 'items.bulkAdd'(t, u, p) {
+    const lines = (p.lines || []).slice(0, 500);
+    let order = await maxOrder(t.c, 'mn_items');
+    const now = new Date().toISOString();
+    for (const l of lines) {
+      const f = itemFields({ recommended_by: u.id, rec_seen: p.rec_seen, notify: p.notify ?? true, ...l });
+      await t.set('items', uid(), { ...f, status: 'pool', sort_order: ++order, ratings: {}, added_by: u.id, added_at: now });
+    }
+    return { summary: `added ${lines.length} movie${lines.length === 1 ? '' : 's'} from a list` };
+  },
+  async 'item.update'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
+    await canEditItem(t.c, u, item);
+    const f = itemFields(p.fields || {});
+    if ('collection_id' in f && f.collection_id && f.collection_id !== item.collection_id && !('position' in f)) {
+      const { rows } = await t.c.query('SELECT COALESCE(MAX(position),0)+1 n FROM mn_items WHERE collection_id=$1', [f.collection_id]);
+      f.position = rows[0].n;
+    }
+    await t.set('items', item.id, f);
+    return { summary: `edited “${f.title || item.title}”` };
+  },
+  async 'item.delete'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item) return { summary: '' };
+    await canEditItem(t.c, u, item);
+    await t.set('items', item.id, null);
+    return { summary: `removed “${item.title}”` };
+  },
+  async 'pool.set'(t, u, p) {
+    // live entries list: [{id?, title, recommended_by?}] for standalone pool movies, in order
+    const { rows } = await t.c.query(`SELECT * FROM mn_items WHERE status='pool' AND collection_id IS NULL ORDER BY sort_order`);
+    const current = new Map(rows.map(r => [r.id, normalizeRow(r)]));
+    const keep = new Set();
+    const now = new Date().toISOString();
+    let i = 0, added = 0, removed = 0, edited = 0;
+    for (const e of (p.entries || []).slice(0, 500)) {
+      i++;
+      const title = clean(e.title, 200); if (!title) continue;
+      const patch = { title, sort_order: i };
+      if ('recommended_by' in e) patch.recommended_by = clean(e.recommended_by, 40);
+      if (e.id && current.has(e.id)) {
+        keep.add(e.id);
+        const cur = current.get(e.id);
+        const changed = cur.title !== title || ('recommended_by' in patch && cur.recommended_by !== patch.recommended_by);
+        if (changed && !isAdmin(u) && cur.added_by !== u.id && cur.recommended_by !== u.id) { await t.set('items', e.id, { sort_order: i }); continue; }
+        if (changed) edited++;
+        if (changed || cur.sort_order !== i) await t.set('items', e.id, patch);
+      } else {
+        added++;
+        await t.set('items', uid(), { recommended_by: u.id, ...patch, status: 'pool', rec_seen: false, notify: true, series: false, ratings: {}, added_by: u.id, added_at: now });
+      }
+    }
+    for (const [id, cur] of current) {
+      if (keep.has(id)) continue;
+      if (!isAdmin(u) && cur.added_by !== u.id && cur.recommended_by !== u.id) fail(403, `Only admins can remove “${cur.title}” (someone else added it)`);
+      removed++;
+      await t.set('items', id, null);
+    }
+    const parts = [];
+    if (added) parts.push(`added ${added}`); if (edited) parts.push(`edited ${edited}`); if (removed) parts.push(`removed ${removed}`);
+    return { summary: parts.length ? `edited the list (${parts.join(', ')})` : 'reordered the list' };
+  },
+  async 'pool.reorder'(t, u, p) {
+    let i = 0;
+    for (const id of (p.ids || []).slice(0, 1000)) await t.set('items', String(id), { sort_order: ++i });
+    return { summary: p.label || 'reordered the list' };
+  },
+  async 'item.watch'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
+    await t.set('items', item.id, { status: 'watched', watched_at: new Date().toISOString(), ratings: cleanRatings(p.ratings) });
+    let extra = '';
+    const next = clean(p.next_title, 200);
+    if (next) {
+      const order = await maxOrder(t.c, 'mn_items');
+      await t.set('items', uid(), { title: next, recommended_by: item.recommended_by, rec_seen: item.rec_seen, notify: item.notify, series: true, status: 'pool', sort_order: order + 1, ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
+      extra = ` and put “${next}” on the wheel`;
+    }
+    return { summary: `watched “${item.title}”${extra}` };
+  },
+  async 'item.rate'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
+    await t.set('items', item.id, { ratings: cleanRatings(p.ratings) });
+    return { summary: `updated ratings for “${item.title}”` };
+  },
+  async 'item.unwatch'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
+    await t.set('items', item.id, { status: 'pool', watched_at: null });
+    return { summary: `put “${item.title}” back on the wheel` };
+  },
+  async 'collection.save'(t, u, p) {
+    const existing = p.id ? await getRow(t.c, 'collections', p.id) : null;
+    if (existing && !isAdmin(u) && existing.added_by !== u.id && existing.recommended_by !== u.id) fail(403, 'Only admins can change collections other people made');
+    const name = clean(p.name, 120); if (!name) fail(400, 'A collection needs a name');
+    const id = existing ? existing.id : uid();
+    const f = { name, poster_url: cleanUrl(p.poster_url), note: clean(p.note, 1000), recommended_by: clean(p.recommended_by, 40) || u.id, rec_seen: !!p.rec_seen, notify: p.notify !== false, on_wheel: p.on_wheel !== false };
+    if (!existing) Object.assign(f, { sort_order: (await maxOrder(t.c, 'mn_collections')) + 1, added_by: u.id, added_at: new Date().toISOString() });
+    await t.set('collections', id, f);
+    // movies in order: [{id?, title}]
+    if (Array.isArray(p.movies)) {
+      const { rows } = await t.c.query('SELECT * FROM mn_items WHERE collection_id=$1', [id]);
+      const cur = new Map(rows.map(r => [r.id, normalizeRow(r)]));
+      const keep = new Set();
+      let pos = 0;
+      let order = await maxOrder(t.c, 'mn_items');
+      for (const m of p.movies.slice(0, 200)) {
+        const title = clean(m.title, 200); if (!title) continue;
+        pos++;
+        if (m.id && cur.has(m.id)) { keep.add(m.id); const c0 = cur.get(m.id); if (c0.title !== title || c0.position !== pos) await t.set('items', m.id, { title, position: pos }); }
+        else if (m.id) { // existing standalone movie moved into the collection
+          const it = await getRow(t.c, 'items', m.id);
+          if (it) { keep.add(m.id); await t.set('items', m.id, { title, collection_id: id, position: pos }); }
+        } else {
+          await t.set('items', uid(), { title, collection_id: id, position: pos, recommended_by: f.recommended_by, rec_seen: f.rec_seen, notify: f.notify, series: false, status: 'pool', sort_order: ++order, ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
+        }
+      }
+      for (const [mid, m] of cur) {
+        if (keep.has(mid)) continue;
+        if (m.status === 'watched') await t.set('items', mid, { collection_id: null, position: null }); // keep history
+        else await t.set('items', mid, null);
+      }
+    }
+    return { summary: `${existing ? 'edited' : 'created'} the collection “${name}”`, id };
+  },
+  async 'collection.toggle'(t, u, p) {
+    const col = await getRow(t.c, 'collections', p.id); if (!col) fail(404, 'That collection is gone');
+    await t.set('collections', col.id, { on_wheel: !!p.on_wheel });
+    return { summary: `${p.on_wheel ? 'put' : 'took'} “${col.name}” ${p.on_wheel ? 'on' : 'off'} the wheel` };
+  },
+  async 'collection.delete'(t, u, p) {
+    const col = await getRow(t.c, 'collections', p.id); if (!col) return { summary: '' };
+    if (!isAdmin(u) && col.added_by !== u.id && col.recommended_by !== u.id) fail(403, 'Only admins can delete collections other people made');
+    const { rows } = await t.c.query('SELECT * FROM mn_items WHERE collection_id=$1', [col.id]);
+    for (const m of rows) {
+      if (m.status === 'watched' || p.keep_movies) await t.set('items', m.id, { collection_id: null, position: null });
+      else await t.set('items', m.id, null);
+    }
+    await t.set('collections', col.id, null);
+    return { summary: `deleted the collection “${col.name}”` };
+  },
+  async 'user.create'(t, u, p) {
+    needAdmin(u);
+    const username = validUsername(p.username);
+    const { rows } = await t.c.query('SELECT 1 FROM mn_users WHERE username=$1', [username]);
+    if (rows.length) fail(409, `The username “${username}” is taken`);
+    const role = p.role === 'admin' ? 'admin' : 'member';
+    const { rows: cnt } = await t.c.query('SELECT COUNT(*)::int n FROM mn_users');
+    const f = {
+      username, display_name: clean(p.display_name, 40) || username, avatar_url: cleanUrl(p.avatar_url), color: clean(p.color, 20) || COLORS[cnt[0].n % COLORS.length],
+      role, password_hash: role === 'admin' ? hashPassword(validPassword(p.password)) : null,
+      sort_order: (await maxOrder(t.c, 'mn_users')) + 1, created_at: new Date().toISOString(),
+    };
+    const id = uid();
+    await t.set('users', id, f);
+    return { summary: `added ${f.display_name} to the crew${role === 'admin' ? ' as an admin' : ''}`, id };
+  },
+  async 'user.update'(t, u, p) {
+    const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
+    if (target.id !== u.id) needAdmin(u);
+    const f = {};
+    const x = p.fields || {};
+    if ('display_name' in x) { f.display_name = clean(x.display_name, 40); if (!f.display_name) fail(400, 'Name can’t be empty'); }
+    if ('avatar_url' in x) f.avatar_url = cleanUrl(x.avatar_url);
+    if ('color' in x) f.color = clean(x.color, 20);
+    if ('bio' in x) f.bio = clean(x.bio, 300);
+    if ('username' in x && normUser(x.username) !== target.username) {
+      needAdmin(u);
+      f.username = validUsername(x.username);
+      const { rows } = await t.c.query('SELECT 1 FROM mn_users WHERE username=$1 AND id<>$2', [f.username, target.id]);
+      if (rows.length) fail(409, `The username “${f.username}” is taken`);
+    }
+    await t.set('users', target.id, f);
+    return { summary: target.id === u.id ? 'updated their profile' : `updated ${target.display_name}'s profile` };
+  },
+  async 'user.setRole'(t, u, p) {
+    needAdmin(u);
+    const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
+    const role = p.role === 'admin' ? 'admin' : 'member';
+    if (target.id === u.id && role !== 'admin') {
+      const { rows } = await t.c.query(`SELECT COUNT(*)::int n FROM mn_users WHERE role='admin'`);
+      if (rows[0].n <= 1) fail(400, 'You’re the only admin — make someone else admin first');
+    }
+    const f = { role };
+    if (role === 'admin' && (p.password || !target.password_hash)) f.password_hash = hashPassword(validPassword(p.password));
+    if (role === 'member') f.password_hash = null;
+    await t.set('users', target.id, f);
+    if (target.id !== u.id) await t.c.query('DELETE FROM mn_sessions WHERE user_id=$1', [target.id]); // must log in again
+    return { summary: role === 'admin' ? `made ${target.display_name} an admin` : `made ${target.display_name} a regular member` };
+  },
+  async 'user.setPassword'(t, u, p) {
+    const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
+    if (target.id !== u.id) needAdmin(u);
+    if (target.role !== 'admin') fail(400, 'Only admins have passwords');
+    if (target.id === u.id && !isAdmin(u)) fail(403, 'Not allowed');
+    await t.c.query('UPDATE mn_users SET password_hash=$1 WHERE id=$2', [hashPassword(validPassword(p.password)), target.id]);
+    if (target.id !== u.id) await t.c.query('DELETE FROM mn_sessions WHERE user_id=$1', [target.id]);
+    await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes) VALUES ($1,$2,$3,$4)', [u.id, 'user', target.id === u.id ? 'changed their password' : `changed ${target.display_name}'s password`, []]);
+    return { summary: '' };
+  },
+  async 'user.delete'(t, u, p) {
+    needAdmin(u);
+    if (p.id === u.id) fail(400, 'You can’t remove yourself');
+    const target = await getRow(t.c, 'users', p.id); if (!target) return { summary: '' };
+    await t.set('users', target.id, null);
+    return { summary: `removed ${target.display_name} from the crew` };
+  },
+  async 'users.reorder'(t, u, p) {
+    needAdmin(u);
+    let i = 0;
+    for (const id of (p.ids || []).slice(0, 200)) await t.set('users', String(id), { sort_order: ++i });
+    return { summary: 'reordered the crew' };
+  },
+  async 'log.revert'(t, u, p) { return revertOrRedo(t, u, p, 'revert'); },
+  async 'log.redo'(t, u, p) { return revertOrRedo(t, u, p, 'redo'); },
+  async 'import.legacy'(t, u, p) {
+    needAdmin(u);
+    const people = (p.people || []).slice(0, 100), movies = (p.movies || []).slice(0, 2000);
+    const map = {};
+    const { rows: existing } = await t.c.query('SELECT id, username, display_name FROM mn_users');
+    let order = await maxOrder(t.c, 'mn_users');
+    for (const pp of people) {
+      const name = clean(pp.name, 40); if (!name) continue;
+      const hit = existing.find(e => e.display_name.toLowerCase() === name.toLowerCase() || e.username === normUser(name));
+      if (hit) { map[pp.id] = hit.id; continue; }
+      let username = normUser(name).replace(/[^a-z0-9_.-]/g, '') || 'friend';
+      while (existing.find(e => e.username === username)) username += '1';
+      const id = uid();
+      await t.set('users', id, { username, display_name: name, color: clean(pp.color, 20), avatar_url: /^https?:/.test(pp.photo || '') ? pp.photo : null, role: 'member', password_hash: null, sort_order: ++order, created_at: new Date().toISOString() });
+      existing.push({ id, username, display_name: name });
+      map[pp.id] = id;
+    }
+    let io = await maxOrder(t.c, 'mn_items');
+    for (const m of movies) {
+      const title = clean(m.title, 200); if (!title) continue;
+      const ratings = {};
+      for (const [k, v] of Object.entries(m.ratings || {})) if (map[k]) ratings[map[k]] = v;
+      await t.set('items', uid(), {
+        title, recommended_by: map[m.by] || null, rec_seen: !!m.byWatched, notify: m.notify !== false, series: !!m.series,
+        status: m.status === 'watched' ? 'watched' : 'pool', sort_order: ++io, ratings: cleanRatings(ratings), added_by: u.id,
+        added_at: new Date(m.addedAt || Date.now()).toISOString(), watched_at: m.watchedAt ? new Date(m.watchedAt).toISOString() : null,
+      });
+    }
+    return { summary: `imported ${movies.length} movies and ${people.length} people from the old site` };
+  },
+};
+
+async function revertOrRedo(t, u, p, mode) {
+  const { rows } = await t.c.query('SELECT * FROM mn_log WHERE id=$1 FOR UPDATE', [p.id]);
+  const entry = rows[0]; if (!entry) fail(404, 'That change is gone');
+  if (!isAdmin(u) && entry.user_id !== u.id) fail(403, 'You can only undo your own changes');
+  if (mode === 'revert' && entry.reverted) fail(400, 'Already undone');
+  if (mode === 'redo' && !entry.reverted) fail(400, 'That change is already in place');
+  const changes = entry.changes || [];
+  if (!changes.length) fail(400, 'That change can’t be undone');
+  const list = mode === 'revert' ? [...changes].reverse() : changes;
+  // conflict check: rows must still look like we left them
+  if (!p.force) {
+    for (const ch of list) {
+      const expect = mode === 'revert' ? ch.after : ch.before;
+      const now = stripSecret(ch.t, await getRow(t.c, ch.t, ch.id));
+      if (JSON.stringify(sortKeys(now)) !== JSON.stringify(sortKeys(expect))) {
+        return { conflict: true, summary: '' };
+      }
+    }
+  }
+  for (const ch of list) {
+    const target = mode === 'revert' ? ch.before : ch.after;
+    if (target == null) await rawWrite(t.c, ch.t, ch.id, null);
+    else {
+      const row = { ...target };
+      if (ch.t === 'users') {
+        const cur = await getRow(t.c, 'users', ch.id);
+        if (cur) delete row.password_hash; // keep current password
+        else row.password_hash = null;
+        if (row.role === 'admin' && !(cur && cur.password_hash)) row.role = 'member'; // can't restore an admin without a password
+        if (row.username) { const { rows: dup } = await t.c.query('SELECT 1 FROM mn_users WHERE username=$1 AND id<>$2', [row.username, ch.id]); if (dup.length) row.username += '-' + uid().slice(0, 3).toLowerCase(); }
+      }
+      await rawWrite(t.c, ch.t, ch.id, row);
+    }
+  }
+  await t.c.query('UPDATE mn_log SET reverted=$1, reverted_by=$2, reverted_at=now() WHERE id=$3', [mode === 'revert', u.id, entry.id]);
+  return { summary: '' };
+}
+const sortKeys = o => o && Object.keys(o).sort().reduce((a, k) => { a[k] = o[k] && typeof o[k] === 'object' && !Array.isArray(o[k]) ? sortKeys(o[k]) : o[k]; return a; }, {});
+
+/* ---------- routes ---------- */
+async function route(req) {
+  const url = new URL(req.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+  const body = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
+
+  if (path === '/' || path === '/status') {
+    const { rows } = await pool.query('SELECT COUNT(*)::int n FROM mn_users');
+    return json({ ok: true, needs_setup: rows[0].n === 0 });
+  }
+
+  if (path === '/setup' && req.method === 'POST') {
+    return json(await tx(async c => {
+      await c.query('LOCK TABLE mn_users IN EXCLUSIVE MODE');
+      const { rows } = await c.query('SELECT COUNT(*)::int n FROM mn_users');
+      if (rows[0].n > 0) fail(409, 'Setup is already done');
+      const username = validUsername(body.username);
+      const user = { id: uid(), username, display_name: clean(body.display_name, 40) || username, role: 'admin', password_hash: hashPassword(validPassword(body.password)), color: COLORS[0], sort_order: 1, created_at: new Date().toISOString() };
+      const t = new Tx(c, user);
+      await t.set('users', user.id, user);
+      await c.query('INSERT INTO mn_log (user_id, kind, summary, changes) VALUES ($1,$2,$3,$4)', [user.id, 'user', 'set up Movie Night', []]);
+      const token = await newSession(c, user, req.headers.get('user-agent'));
+      return { token, user: publicUser(user) };
+    }));
+  }
+
+  if (path === '/login' && req.method === 'POST') {
+    const username = normUser(body.username);
+    if (!username) fail(400, 'Type your username');
+    throttle(username);
+    const { rows } = await pool.query('SELECT * FROM mn_users WHERE username=$1', [username]);
+    const user = rows[0];
+    if (!user) { noteFail(username); fail(404, 'No one with that username — ask Alex for yours'); }
+    if (user.role === 'admin') {
+      if (!body.password) return json({ needs_password: true });
+      if (!checkPassword(String(body.password), user.password_hash)) { noteFail(username); fail(401, 'Wrong password'); }
+    }
+    failures.delete(username);
+    const token = await newSession(pool, user, req.headers.get('user-agent'));
+    return json({ token, user: publicUser(normalizeRow(user)) });
+  }
+
+  const me = await authUser(req);
+  if (!me) fail(401, 'signed_out');
+
+  if (path === '/logout' && req.method === 'POST') {
+    const token = (req.headers.get('authorization') || '').slice(7);
+    await pool.query('DELETE FROM mn_sessions WHERE token_hash=$1', [sha(token)]);
+    return json({ ok: true });
+  }
+
+  if (path === '/state') {
+    const since = Number(url.searchParams.get('v') || 0);
+    const v = await version();
+    if (since && since === v) return json({ version: v, unchanged: true, me: publicUser(me) });
+    return json({ ...(await fullState()), me: publicUser(me) });
+  }
+
+  if (path === '/act' && req.method === 'POST') {
+    const fn = ACTIONS[body.op];
+    if (!fn) fail(400, 'Unknown action');
+    const result = await tx(async c => {
+      const t = new Tx(c, me);
+      const r = await fn(t, me, body.payload || {});
+      if (r?.summary) await t.log(body.op.split('.')[0], r.summary);
+      return r;
+    });
+    return json({ ok: !result?.conflict, conflict: !!result?.conflict, id: result?.id || null, ...(await fullState()), me: publicUser(await getRow(pool, 'users', me.id) || me) });
+  }
+
+  fail(404, 'Not found');
+}
+
+export default {
+  async fetch(req) {
+    try { return await route(req); }
+    catch (e) {
+      if (e instanceof HttpError) return json({ error: e.message }, e.status);
+      if (e && e.code === '23505') return json({ error: 'That already exists' }, 409);
+      console.error(e);
+      return json({ error: 'Something went wrong on the server' }, 500);
+    }
+  },
+};
