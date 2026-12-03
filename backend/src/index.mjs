@@ -139,6 +139,8 @@ async function fullState(me) {
 
 /* ---------- actions ---------- */
 const isAdmin = u => u.role === 'admin';
+const ROLES = ['member', 'viewer', 'admin'];
+const normRole = r => (ROLES.includes(r) ? r : 'member');
 const needAdmin = u => { if (!isAdmin(u)) fail(403, 'Only admins can do that'); };
 async function maxOrder(c, table, where = '') { const { rows } = await c.query(`SELECT COALESCE(MAX(sort_order),0) m FROM ${table} ${where}`); return Number(rows[0].m); }
 async function userName(c, id) { if (!id) return 'nobody'; const { rows } = await c.query('SELECT display_name FROM mn_users WHERE id=$1', [id]); return rows[0]?.display_name || 'someone'; }
@@ -317,7 +319,7 @@ const ACTIONS = {
     const username = validUsername(p.username);
     const { rows } = await t.c.query('SELECT 1 FROM mn_users WHERE username=$1', [username]);
     if (rows.length) fail(409, `The username “${username}” is taken`);
-    const role = p.role === 'admin' ? 'admin' : 'member';
+    const role = normRole(p.role);
     const { rows: cnt } = await t.c.query('SELECT COUNT(*)::int n FROM mn_users');
     const f = {
       username, display_name: clean(p.display_name, 40) || username, avatar_url: cleanUrl(p.avatar_url), color: clean(p.color, 20) || COLORS[cnt[0].n % COLORS.length],
@@ -326,7 +328,7 @@ const ACTIONS = {
     };
     const id = uid();
     await t.set('users', id, f);
-    return { summary: `added ${f.display_name} to the crew${role === 'admin' ? ' as an admin' : ''}`, id };
+    return { summary: `added ${f.display_name} to the crew${role === 'admin' ? ' as an admin' : role === 'viewer' ? ' (view-only)' : ''}`, id };
   },
   async 'user.update'(t, u, p) {
     const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
@@ -349,17 +351,17 @@ const ACTIONS = {
   async 'user.setRole'(t, u, p) {
     needAdmin(u);
     const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
-    const role = p.role === 'admin' ? 'admin' : 'member';
+    const role = normRole(p.role);
     if (target.id === u.id && role !== 'admin') {
       const { rows } = await t.c.query(`SELECT COUNT(*)::int n FROM mn_users WHERE role='admin'`);
       if (rows[0].n <= 1) fail(400, 'You’re the only admin — make someone else admin first');
     }
     const f = { role };
     if (role === 'admin' && (p.password || !target.password_hash)) f.password_hash = hashPassword(validPassword(p.password));
-    if (role === 'member') f.password_hash = null;
+    if (role !== 'admin') f.password_hash = null;
     await t.set('users', target.id, f);
     if (target.id !== u.id) await t.c.query('DELETE FROM mn_sessions WHERE user_id=$1', [target.id]); // must log in again
-    return { summary: role === 'admin' ? `made ${target.display_name} an admin` : `made ${target.display_name} a regular member` };
+    return { summary: role === 'admin' ? `made ${target.display_name} an admin` : role === 'viewer' ? `made ${target.display_name} view-only` : `made ${target.display_name} a regular member` };
   },
   async 'user.setPassword'(t, u, p) {
     const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
@@ -533,6 +535,7 @@ async function route(req) {
   if (path === '/act' && req.method === 'POST') {
     const fn = ACTIONS[body.op];
     if (!fn) fail(400, 'Unknown action');
+    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});
