@@ -55,7 +55,7 @@ function noteFail(key) { const f = failures.get(key) || { count: 0, at: 0 }; f.c
 
 /* ---------- generic row writes with undo info ---------- */
 const TABLES = {
-  users: { name: 'mn_users', cols: ['id', 'username', 'display_name', 'avatar_url', 'color', 'bio', 'role', 'password_hash', 'sort_order', 'created_at'] },
+  users: { name: 'mn_users', cols: ['id', 'username', 'display_name', 'avatar_url', 'color', 'bio', 'role', 'password_hash', 'blocked', 'sort_order', 'created_at'] },
   items: { name: 'mn_items', cols: ['id', 'title', 'year', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'series', 'status', 'collection_id', 'position', 'sort_order', 'ratings', 'added_by', 'added_at', 'watched_at'] },
   collections: { name: 'mn_collections', cols: ['id', 'name', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'on_wheel', 'sort_order', 'added_by', 'added_at'] },
 };
@@ -108,7 +108,7 @@ async function authUser(req) {
   const token = h.startsWith('Bearer ') ? h.slice(7) : '';
   if (!token) return null;
   const { rows } = await pool.query(
-    `UPDATE mn_sessions s SET last_seen = now() FROM mn_users u WHERE s.token_hash = $1 AND u.id = s.user_id RETURNING u.*`, [sha(token)]);
+    `UPDATE mn_sessions s SET last_seen = now() FROM mn_users u WHERE s.token_hash = $1 AND u.id = s.user_id AND NOT u.blocked RETURNING u.*`, [sha(token)]);
   return rows[0] ? normalizeRow(rows[0]) : null;
 }
 async function newSession(c, user, ua) {
@@ -116,7 +116,7 @@ async function newSession(c, user, ua) {
   await c.query('INSERT INTO mn_sessions (token_hash, user_id, user_agent) VALUES ($1,$2,$3)', [sha(token), user.id, clean(ua, 200)]);
   return token;
 }
-const publicUser = u => u && ({ id: u.id, username: u.username, display_name: u.display_name, avatar_url: u.avatar_url, color: u.color, bio: u.bio, role: u.role, sort_order: u.sort_order, created_at: u.created_at, has_password: !!u.password_hash });
+const publicUser = u => u && ({ id: u.id, username: u.username, display_name: u.display_name, avatar_url: u.avatar_url, color: u.color, bio: u.bio, role: u.role, blocked: !!u.blocked, sort_order: u.sort_order, created_at: u.created_at, has_password: !!u.password_hash });
 
 /* ---------- state ---------- */
 async function version() { const { rows } = await pool.query(`SELECT v FROM mn_meta WHERE k='version'`); return Number(rows[0]?.v || 0); }
@@ -371,6 +371,19 @@ const ACTIONS = {
     await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes) VALUES ($1,$2,$3,$4)', [u.id, 'user', target.id === u.id ? 'changed their password' : `changed ${target.display_name}'s password`, []]);
     return { summary: '' };
   },
+  async 'user.setBlocked'(t, u, p) {
+    needAdmin(u);
+    if (p.id === u.id) fail(400, 'You can’t block yourself');
+    const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
+    const blocked = !!p.blocked;
+    if (blocked && target.role === 'admin') {
+      const { rows } = await t.c.query(`SELECT COUNT(*)::int n FROM mn_users WHERE role='admin' AND NOT blocked AND id<>$1`, [target.id]);
+      if (rows[0].n < 1) fail(400, 'Someone has to stay an admin who can log in');
+    }
+    await t.set('users', target.id, { blocked });
+    if (blocked) await t.c.query('DELETE FROM mn_sessions WHERE user_id=$1', [target.id]);
+    return { summary: blocked ? `blocked ${target.display_name} from logging in` : `let ${target.display_name} log in again` };
+  },
   async 'user.delete'(t, u, p) {
     needAdmin(u);
     if (p.id === u.id) fail(400, 'You can’t remove yourself');
@@ -491,6 +504,7 @@ async function route(req) {
     const { rows } = await pool.query('SELECT * FROM mn_users WHERE username=$1', [username]);
     const user = rows[0];
     if (!user) { noteFail(username); fail(404, 'No one with that username — ask Alex for yours'); }
+    if (user.blocked) fail(403, 'This username is blocked from logging in — ask an admin');
     if (user.role === 'admin') {
       if (!body.password) return json({ needs_password: true });
       if (!checkPassword(String(body.password), user.password_hash)) { noteFail(username); fail(401, 'Wrong password'); }

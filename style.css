@@ -569,3 +569,14 @@ a.pod:hover, a.champ:hover { transform: translateY(-3px); }
   .auth-title { font-size: 44px; }
   .top-right .sync { display: none; }
 }
+
+/* ---- Blocked users ---- */
+.role-badge.blocked { background: rgba(255,93,108,0.15); color: var(--red); }
+.crew-card.blocked .crew-link > .avatar { filter: grayscale(1); opacity: .5; }
+.crew-card.blocked .crew-name { color: var(--muted); }
+.block-box { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: var(--panel); border: 1px solid var(--line); }
+.block-box p { margin: 4px 0 0; }
+.ph-actions { display: flex; flex-direction: column; gap: 8px; }
+@media (max-width: 640px) { .ph-actions { flex-direction: row; justify-content: center; } }
+.form label:not(.toggle):not(.opt) { display: block; }
+.form label:not(.toggle):not(.opt) > input, .form label:not(.toggle):not(.opt) > select, .form label:not(.toggle):not(.opt) > textarea { display: block; margin-top: 6px; }

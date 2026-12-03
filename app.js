@@ -931,10 +931,10 @@ function renderCrew() {
   const counts = trophyCounts();
   $('#crewGrid').innerHTML = S.users.map((u, i) => {
     const st = statsFor(u.id), recs = S.items.filter(m => m.recommended_by === u.id).length, c = counts[u.id];
-    return `<div class="crew-card${u.id === S.me.id ? ' me' : ''}">
+    return `<div class="crew-card${u.id === S.me.id ? ' me' : ''}${u.blocked ? ' blocked' : ''}">
       <a class="crew-link" href="#profile/${esc(u.id)}">
         ${avatar(u.id, 'xl')}
-        <div class="crew-name">${esc(u.display_name)}${u.role === 'admin' ? ' <span class="role-badge">Admin</span>' : ''}</div>
+        <div class="crew-name">${esc(u.display_name)}${u.role === 'admin' ? ' <span class="role-badge">Admin</span>' : ''}${u.blocked ? ' <span class="role-badge blocked">Blocked</span>' : ''}</div>
         ${u.username ? `<div class="muted small">@${esc(u.username)}</div>` : ''}
         <div class="crew-stats"><span><b>${recs}</b> picks</span><span><b>${st.avg == null ? '—' : fmt(st.avg)}</b> avg</span>${c ? `<span>${c.year ? '👑' + c.year + ' ' : ''}${c.month ? '🏆' + c.month + ' ' : ''}${c.week ? '🏅' + c.week : ''}</span>` : ''}</div>
       </a>
@@ -1012,11 +1012,14 @@ function renderProfile() {
       ${avatar(u.id, 'xxl')}
       <div class="ph-info">
         <h1>${esc(u.display_name)}</h1>
-        <div class="ph-meta">${u.role === 'admin' ? '<span class="role-badge">Admin</span>' : '<span class="role-badge member">Member</span>'}${u.username ? `<span class="muted">@${esc(u.username)}</span>` : ''}<span class="muted">Joined ${dateStr(u.created_at)}</span></div>
+        <div class="ph-meta">${u.role === 'admin' ? '<span class="role-badge">Admin</span>' : '<span class="role-badge member">Member</span>'}${u.blocked ? '<span class="role-badge blocked">🚫 Blocked from logging in</span>' : ''}${u.username ? `<span class="muted">@${esc(u.username)}</span>` : ''}<span class="muted">Joined ${dateStr(u.created_at)}</span></div>
         ${u.bio ? `<p class="ph-bio">${esc(u.bio)}</p>` : ''}
         <div class="ph-trophies">${counts.year ? `<span class="tro y">👑 ${counts.year}</span>` : ''}${counts.month ? `<span class="tro">🏆 ${counts.month}</span>` : ''}${counts.week ? `<span class="tro">🏅 ${counts.week}</span>` : ''}</div>
       </div>
-      ${canEditProfile ? `<button class="btn ghost" id="editProfileBtn">✏️ Edit${u.id === S.me.id ? ' my profile' : ''}</button>` : ''}
+      <div class="ph-actions">
+        ${canEditProfile ? `<button class="btn ghost" id="editProfileBtn">✏️ Edit${u.id === S.me.id ? ' my profile' : ''}</button>` : ''}
+        ${isAdmin() && u.id !== S.me.id ? `<button class="btn ${u.blocked ? 'gold' : 'danger'}" id="blockBtn">${u.blocked ? '✅ Allow login' : '🚫 Block login'}</button>` : ''}
+      </div>
     </div>
     <div class="stat-row">
       <div class="stat"><b>${st.avg == null ? '—' : fmt(st.avg)}</b><span>avg rating of their picks</span></div>
@@ -1046,6 +1049,10 @@ function renderProfile() {
       { max: 10, title: i => list[i].title, label: (v, i) => `${fmt(v)} / 10 · ${dateStr(list[i].watched_at)}` });
   }
   $('#editProfileBtn')?.addEventListener('click', () => openProfileEdit(u.id));
+  $('#blockBtn')?.addEventListener('click', async () => {
+    if (!u.blocked && !await confirmBox(`Block ${u.display_name}?`, `They get signed out and can't log in until you allow it again. Their picks, ratings and trophies stay.`, 'Block login')) return;
+    try { await act('user.setBlocked', { id: u.id, blocked: !u.blocked }); toast(u.blocked ? `${u.display_name} can log in again` : `${u.display_name} is blocked from logging in`); } catch (e) {}
+  });
 }
 
 let peId = null, peRole = 'member', peColor = null;
@@ -1062,6 +1069,8 @@ function openProfileEdit(id) {
   $('#peSelfPw').classList.toggle('hidden', !(self && isAdmin()));
   $('#peMyPass').value = '';
   $('#peDelete').classList.toggle('hidden', !isAdmin() || self);
+  $('#peBlockWrap').classList.toggle('hidden', self);
+  $('#peAllowed').checked = !u.blocked;
   updatePeAvatar();
   openModal('profileEdit');
 }
@@ -1091,6 +1100,7 @@ $('#peForm').addEventListener('submit', async e => {
     } else if (isAdmin() && u.role === 'admin' && u.id !== S.me.id && $('#pePass').value) {
       await act('user.setPassword', { id: u.id, password: $('#pePass').value });
     }
+    if (isAdmin() && u.id !== S.me.id && $('#peAllowed').checked === !!u.blocked) await act('user.setBlocked', { id: u.id, blocked: !$('#peAllowed').checked });
     if ($('#peMyPass').value && u.id === S.me.id) await act('user.setPassword', { id: u.id, password: $('#peMyPass').value });
     closeModal('profileEdit'); toast('Profile saved');
   } catch (err) {}

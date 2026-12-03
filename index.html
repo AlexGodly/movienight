@@ -11,7 +11,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20261203">
+<link rel="stylesheet" href="style.css?v=20261203b">
 </head>
 <body>
 <div class="bg-glow"></div>
@@ -453,6 +453,10 @@
           <button type="button" data-role="member">👤 Member</button>
           <button type="button" data-role="admin">⭐ Admin</button>
         </div>
+        <div id="peBlockWrap" class="block-box">
+          <label class="toggle"><input type="checkbox" id="peAllowed"><span></span> <b>Can log in</b></label>
+          <p class="muted small">Turn off to block this username from logging in. They stay in the crew with all their picks, ratings and trophies.</p>
+        </div>
         <label id="pePassWrap" class="hidden"><span id="pePassLabel">Password</span><input id="pePass" type="text" autocomplete="off" placeholder="6+ characters"></label>
       </div>
       <div id="peSelfPw" class="hidden">
@@ -484,6 +488,6 @@
 
 <script src="vendor/chart.umd.min.js"></script>
 <script src="vendor/confetti.browser.js"></script>
-<script src="app.js?v=20261203"></script>
+<script src="app.js?v=20261203b"></script>
 </body>
 </html>
