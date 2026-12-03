@@ -281,7 +281,7 @@ function mineToggles(m, { big = false } = {}) {
   const inv = meIn(inviteIds(m)), seen = meIn(seenIds(m));
   return `<span class="mine${big ? ' big' : ''}">
     <button class="mtog${inv ? ' on' : ''}" data-mine="invite" title="${inv ? "You'll be invited — click to undo" : 'Invite me to the watch party for this one'}">${ic(inv ? 'bell' : 'bell-off')}<span>${inv ? "I'm in" : 'Invite me'}</span></button>
-    <button class="mtog${seen ? ' on seen' : ''}" data-mine="seen" title="${seen ? 'You marked it as seen — click to undo' : 'Mark that you already saw it'}">${ic(seen ? 'check' : 'eye')}<span>${seen ? 'Seen it' : "I've seen it"}</span></button>
+    <button class="mtog${seen ? ' on seen' : ''}" data-mine="seen" title="${seen ? 'You saw it before (personal — the movie stays on the wheel). Click to undo' : 'You saw this before on your own. It stays on the wheel for movie night.'}">${ic(seen ? 'check' : 'eye')}<span>${seen ? 'Seen before' : "I've seen it before"}</span></button>
   </span>`;
 }
 function peopleLine(m) {
@@ -292,7 +292,7 @@ async function toggleMine(id, kind) {
   const m = S.items.find(x => x.id === id); if (!m) return;
   try {
     if (kind === 'invite') { const on = !meIn(inviteIds(m)); await act('item.invite', { id, want: on }); toast(on ? `You'll be invited to “${m.title}”` : `No invite for “${m.title}”`); }
-    else { const on = !meIn(seenIds(m)); await act('item.seen', { id, seen: on }); toast(on ? `Marked “${m.title}” as seen` : `Unmarked “${m.title}”`); }
+    else { const on = !meIn(seenIds(m)); await act('item.seen', { id, seen: on }); toast(on ? `Noted: you've seen “${m.title}” before (it stays on the wheel)` : `Unmarked “${m.title}”`); }
   } catch (e) {}
 }
 function fillUserSelect(sel, value, { none = false } = {}) {
@@ -524,7 +524,7 @@ function renderResultMeta() {
     : `<div class="by muted">No one claimed this one</div>`)
     + `<div class="r-people">
         <div class="rp">${ic('bell')}<span>${inv.length ? `<b>Invite:</b> ${names(inv)}` : 'Nobody asked for an invite yet'}</span>${stack(inv, 6)}</div>
-        <div class="rp seen">${ic('eye')}<span>${seen.length ? `<b>Already seen it:</b> ${names(seen)}` : 'Nobody has seen it yet'}</span>${stack(seen, 6)}</div>
+        <div class="rp seen">${ic('eye')}<span>${seen.length ? `<b>Seen it before:</b> ${names(seen)}` : 'Nobody has seen it before'}</span>${stack(seen, 6)}</div>
       </div>`
     + `<div class="r-mine">${mineToggles(m, { big: true })}</div>`
     + (m.note ? `<p class="result-note">“${esc(m.note)}”</p>` : '');
