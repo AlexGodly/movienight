@@ -715,3 +715,18 @@ body.is-viewer .entries-hint { display: none; }
 .list-tabs .pill { margin: 0; background: var(--panel-2); color: var(--muted); }
 .list-tabs button.active .pill { background: var(--gold); color: #111; }
 .col-grid { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+
+/* ---- Searchable pickers ---- */
+.combo { position: relative; }
+.combo-menu { position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 30; display: none; max-height: 280px; overflow: auto; background: #1a1a22; border: 1px solid var(--line-2); border-radius: 14px; padding: 6px; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }
+.combo-menu.open { display: block; animation: fade .12s ease; }
+.combo-opt { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px; cursor: pointer; font-size: 14px; color: var(--text); }
+.combo-opt.hi, .combo-opt:hover { background: var(--panel-2); }
+.combo-opt > .ic { color: #7cc7ff; }
+.combo-opt > .ic:last-child { color: var(--gold); }
+.combo-opt b { font-weight: 600; }
+.combo-empty { padding: 10px; color: var(--muted); font-size: 13px; }
+.modal-card { overflow: visible; }
+.modal-card.wide, .modal-card { max-height: none; }
+.modal { overflow-y: auto; align-items: flex-start; }
+.modal-card { margin: auto 0; }

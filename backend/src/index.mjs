@@ -301,17 +301,21 @@ const ACTIONS = {
         const title = clean(m.title, 200); if (!title) continue;
         pos++;
         if (m.id && cur.has(m.id)) { keep.add(m.id); const c0 = cur.get(m.id); if (c0.title !== title || c0.position !== pos) await t.set('items', m.id, { title, position: pos }); }
-        else if (m.id) { // existing standalone movie moved into the collection
+        else if (m.id) { // existing movie from the list moved into the collection
           const it = await getRow(t.c, 'items', m.id);
-          if (it) { keep.add(m.id); await t.set('items', m.id, { title, collection_id: id, position: pos }); }
+          if (it) {
+            if (it.collection_id && it.collection_id !== id) fail(400, `“${it.title}” is already in another collection`);
+            if (!isAdmin(u) && it.added_by !== u.id && it.recommended_by !== u.id) fail(403, `Only admins can move “${it.title}” (someone else added it)`);
+            keep.add(m.id); await t.set('items', m.id, { title, collection_id: id, position: pos });
+          }
         } else {
           await t.set('items', uid(), { title, collection_id: id, position: pos, recommended_by: f.recommended_by, rec_seen: f.rec_seen, notify: f.notify, series: false, status: 'pool', sort_order: ++order, ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
         }
       }
       for (const [mid, m] of cur) {
         if (keep.has(mid)) continue;
-        if (m.status === 'watched') await t.set('items', mid, { collection_id: null, position: null }); // keep history
-        else await t.set('items', mid, null);
+        // taken out of the collection: goes back to the normal list (never silently deleted)
+        await t.set('items', mid, { collection_id: null, position: null, sort_order: ++order });
       }
     }
     return { summary: `${existing ? 'edited' : 'created'} the collection “${name}”`, id };

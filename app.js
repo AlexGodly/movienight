@@ -314,6 +314,43 @@ function wirePosterPreview(input, target, fallbackEmoji) {
   return upd;
 }
 
+/* ---------- searchable pickers ---------- */
+function combo(input, { options, onPick, onBlur, keepOpen = false }) {
+  const menu = input.nextElementSibling;
+  let items = [], hi = 0, q = '';
+  const render = () => {
+    items = options(q.trim().toLowerCase());
+    menu.innerHTML = items.length ? items.map((o, i) => `<div class="combo-opt${i === hi ? ' hi' : ''}" data-i="${i}">${o.html}</div>`).join('') : '<div class="combo-empty">No matches</div>';
+    menu.classList.add('open');
+  };
+  const pick = o => { onPick(o); if (keepOpen) { q = ''; hi = 0; render(); } else menu.classList.remove('open'); };
+  input.addEventListener('focus', () => { q = keepOpen ? input.value : ''; hi = 0; render(); if (!keepOpen) input.select(); });
+  input.addEventListener('input', () => { q = input.value; hi = 0; render(); });
+  input.addEventListener('keydown', e => {
+    if (!menu.classList.contains('open')) return;
+    if (e.key === 'ArrowDown') { hi = Math.min(items.length - 1, hi + 1); render(); e.preventDefault(); }
+    else if (e.key === 'ArrowUp') { hi = Math.max(0, hi - 1); render(); e.preventDefault(); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (items[hi]) pick(items[hi]); }
+    else if (e.key === 'Escape') { menu.classList.remove('open'); e.stopPropagation(); }
+  });
+  menu.addEventListener('mousedown', e => { const o = e.target.closest('[data-i]'); if (!o) return; e.preventDefault(); pick(items[+o.dataset.i]); });
+  input.addEventListener('blur', () => setTimeout(() => { menu.classList.remove('open'); onBlur?.(); }, 120));
+}
+function colOptions(q) {
+  const none = { id: '', html: `<span class="muted">Not in a collection</span>` };
+  const list = S.collections.filter(c => !q || c.name.toLowerCase().includes(q)).map(c => {
+    const n = colItems(c.id).length;
+    return { id: c.id, html: `${ic('library-big')}<span class="grow">${esc(c.name)}</span><span class="muted small">${n} movie${n === 1 ? '' : 's'}</span>` };
+  });
+  return q ? list : [none, ...list];
+}
+function colPicker(input) {
+  const st = { id: '' };
+  const show = () => { input.value = st.id && col(st.id) ? col(st.id).name : ''; };
+  combo(input, { options: colOptions, onPick: o => { st.id = o.id; show(); }, onBlur: show });
+  return { get: () => (st.id && col(st.id) ? st.id : null), set: id => { st.id = id || ''; show(); } };
+}
+
 /* ---------- routing ---------- */
 function route() {
   const h = location.hash.slice(1);
@@ -622,6 +659,7 @@ $('#qaMoreBtn').addEventListener('click', () => {
   $('#qaMoreBtn').textContent = more.classList.contains('hidden') ? '＋ Poster & details' : '－ Hide details';
 });
 const qaPrev = wirePosterPreview($('#qaPoster'), $('#qaPosterPrev'), '');
+const qaCol = colPicker($('#qaColIn'));
 $('#quickAdd').addEventListener('submit', async e => {
   e.preventDefault();
   const title = $('#qaTitle').value.trim(); if (!title) return;
@@ -629,10 +667,10 @@ $('#quickAdd').addEventListener('submit', async e => {
   try {
     await act('item.add', {
       title, recommended_by: $('#qaBy').value || null, rec_seen: $('#qaSeen').checked, notify: $('#qaNotify').checked, series: $('#qaSeries').checked,
-      year: $('#qaYear').value, poster_url: $('#qaPoster').value, note: $('#qaNote').value, collection_id: $('#qaCol').value || null,
+      year: $('#qaYear').value, poster_url: $('#qaPoster').value, note: $('#qaNote').value, collection_id: qaCol.get(),
     });
     ['#qaTitle', '#qaYear', '#qaPoster', '#qaNote'].forEach(s => $(s).value = '');
-    $('#qaSeen').checked = false; $('#qaSeries').checked = false; $('#qaCol').value = ''; qaPrev();
+    $('#qaSeen').checked = false; $('#qaSeries').checked = false; qaCol.set(''); qaPrev();
     $('#qaTitle').focus();
     toast(`Added “${title}”`);
   } catch (e) {} finally { btn.disabled = false; }
@@ -640,6 +678,7 @@ $('#quickAdd').addEventListener('submit', async e => {
 
 /* ---------- add / edit modal ---------- */
 let editId = null;
+const aCol = colPicker($('#aColIn'));
 const aPrev = wirePosterPreview($('#aPoster'), $('#aPosterSlot'), ic('image'));
 function openAdd(id = null) {
   editId = id;
@@ -651,7 +690,7 @@ function openAdd(id = null) {
   $('#aPoster').value = m?.poster_url || '';
   $('#aNote').value = m?.note || '';
   fillUserSelect($('#aBy'), m ? m.recommended_by : S.me.id, { none: true });
-  fillColSelect($('#aCol'), m?.collection_id);
+  aCol.set(m?.collection_id);
   $('#aSeen').checked = !!m?.rec_seen; $('#aNotify').checked = m ? !!m.notify : true; $('#aSeries').checked = !!m?.series;
   $('#aDelete').classList.toggle('hidden', !m);
   const editable = !m || canEdit(m);
@@ -666,7 +705,7 @@ $('#addForm').addEventListener('submit', async e => {
   e.preventDefault();
   const fields = {
     title: $('#aTitle').value, year: $('#aYear').value, poster_url: $('#aPoster').value, note: $('#aNote').value,
-    recommended_by: $('#aBy').value || null, collection_id: $('#aCol').value || null,
+    recommended_by: $('#aBy').value || null, collection_id: aCol.get(),
     rec_seen: $('#aSeen').checked, notify: $('#aNotify').checked, series: $('#aSeries').checked,
   };
   try {
@@ -753,6 +792,23 @@ $('#iSubmit').addEventListener('click', async () => {
 
 /* ---------- collections ---------- */
 let editColId = null;
+const colLines = () => $('#cMovies').value.split(/\r?\n/).map(l => l.trim().toLowerCase()).filter(Boolean);
+combo($('#cPick'), {
+  keepOpen: true,
+  options: q => {
+    const have = new Set(colLines());
+    return S.items.filter(m => m.status === 'pool' && (!m.collection_id || m.collection_id === editColId) && !have.has(m.title.toLowerCase()))
+      .filter(m => !q || m.title.toLowerCase().includes(q) || uname(m.recommended_by).toLowerCase().includes(q))
+      .slice(0, 8)
+      .map(m => ({ m, html: `${poster(m.poster_url, m.title, 'poster xs')}<span class="grow"><b>${esc(m.title)}</b>${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}<br><span class="muted small">by ${esc(uname(m.recommended_by))}</span></span>${ic('plus')}` }));
+  },
+  onPick: o => {
+    const ta = $('#cMovies');
+    ta.value = (ta.value.trim() ? ta.value.replace(/\s+$/, '') + '\n' : '') + o.m.title;
+    $('#cPick').value = '';
+    toast(`Added “${o.m.title}” to the collection`);
+  },
+});
 const cPrev = wirePosterPreview($('#cPoster'), $('#cPosterSlot'), ic('library-big'));
 function openCollection(id = null) {
   editColId = id;
@@ -764,6 +820,7 @@ function openCollection(id = null) {
   $('#cNote').value = c?.note || '';
   fillUserSelect($('#cBy'), c ? c.recommended_by : S.me.id);
   $('#cMovies').value = c ? colItems(c.id).map(m => m.title).join('\n') : '';
+  $('#cPick').value = '';
   $('#cOnWheel').checked = c ? !!c.on_wheel : true; $('#cSeen').checked = !!c?.rec_seen; $('#cNotify').checked = c ? !!c.notify : true;
   $('#cDelete').classList.toggle('hidden', !c);
   const editable = !c || canEdit(c);
@@ -781,6 +838,7 @@ $('#colForm').addEventListener('submit', async e => {
   const movies = titles.map((t, i) => {
     let hit = cur.find(m => !used.has(m.id) && m.title.toLowerCase() === t.toLowerCase());
     if (!hit && cur[i] && !used.has(cur[i].id) && !titles.some(x => x.toLowerCase() === cur[i].title.toLowerCase())) hit = cur[i];
+    if (!hit) hit = S.items.find(m => !used.has(m.id) && m.status === 'pool' && !m.collection_id && m.title.toLowerCase() === t.toLowerCase());
     if (hit) used.add(hit.id);
     return hit ? { id: hit.id, title: t } : { title: t };
   });
@@ -1375,7 +1433,6 @@ function renderWheelSide() {
   const valid = new Set([...pool().map(m => m.id), ...S.collections.map(c => 'c:' + c.id)]);
   skipped.forEach(id => { if (!valid.has(id)) skipped.delete(id); });
   fillUserSelect($('#qaBy'), $('#qaBy').options.length ? $('#qaBy').value : S.me.id, { none: true });
-  fillColSelect($('#qaCol'), $('#qaCol').value);
   $('#entryCount').textContent = wheelEntries().length;
   if (document.activeElement !== entriesEl && !entriesDirty) entriesEl.value = entriesText();
   const colsOn = S.collections.filter(c => c.on_wheel && nextOf(c.id));
