@@ -380,6 +380,7 @@ function route() {
   $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.view === view || (view === 'profile' && a.dataset.view === 'crew') || (view === 'collection' && a.dataset.view === 'list')));
   $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
   $('#meDrop').classList.remove('open');
+  if (view !== 'list') { $('#batchBar').classList.remove('show'); document.body.classList.remove('selecting'); }
   renderView();
   window.scrollTo({ top: 0 });
 }
@@ -988,7 +989,7 @@ function colCardHtml(c) {
   const list = colItems(c.id), done = list.filter(m => m.status === 'watched').length, next = nextOf(c.id);
   const st = colStatus(c), pct = list.length ? (done / list.length) * 100 : 0;
   const purl = c.poster_url || list.find(m => m.poster_url)?.poster_url;
-  if (local.listView === 'grid') return `<a class="col-tile" href="#collection/${esc(c.id)}" style="--c:${esc(userColor(c.recommended_by))}">
+  if (local.listView === 'grid') return `<a class="col-tile" data-col="${esc(c.id)}" href="#collection/${esc(c.id)}" style="--c:${esc(userColor(c.recommended_by))}">
     <div class="gposter">${purl ? img(purl, 'poster-img', c.name) : ''}<span class="poster-fallback">${esc(c.name)}</span>
       <span class="gcol">${ic('library-big')} ${done}/${list.length}</span>
       <span class="ct-status ${st.cls}">${st.html}</span>
@@ -1038,9 +1039,120 @@ function renderList() {
   if (!all.length) el.innerHTML = `<div class="empty"><b>No movies yet</b>Recommend one, or paste a whole list at once.<div class="row-actions center"><button class="btn gold" data-open="import">${ic('clipboard-list')} Paste a list</button></div></div>`;
   else if (!items.length) el.innerHTML = `<div class="empty"><b>No matches</b>Try another search.</div>`;
   else renderMovies(el, items, 'pool');
+  addSelectBoxes();
 }
 $('#listSearch').addEventListener('input', renderList);
 
+/* ---------- batch actions (Movies & Collections tabs) ---------- */
+const selMovies = new Set(), selCols = new Set();
+const listTab = () => (['collections', 'queue'].includes(local.listTab) ? local.listTab : 'movies');
+const selBox = on => `<label class="sel-check${on ? ' on' : ''}" title="Select"><span>${ic('check')}</span></label>`;
+function addSelectBoxes() {
+  const tab = listTab();
+  if (tab === 'movies') $$('#movieList .movie').forEach(r => { if (!r.querySelector('.sel-check')) { r.insertAdjacentHTML('afterbegin', selBox(selMovies.has(r.dataset.id))); r.classList.toggle('selected', selMovies.has(r.dataset.id)); } });
+  if (tab === 'collections') $$('#colSection [data-col]').forEach(r => { if (!r.querySelector('.sel-check')) { (r.querySelector('.gposter') || r).insertAdjacentHTML('afterbegin', selBox(selCols.has(r.dataset.col))); r.classList.toggle('selected', selCols.has(r.dataset.col)); } });
+  document.body.classList.toggle('selecting', (tab === 'movies' && selMovies.size > 0) || (tab === 'collections' && selCols.size > 0));
+  renderBatchBar();
+}
+document.addEventListener('click', e => {
+  const box = e.target.closest('#view-list .sel-check'); if (!box) return;
+  e.preventDefault(); e.stopPropagation();
+  const movie = box.closest('.movie'), colEl = box.closest('[data-col]');
+  if (listTab() === 'movies' && movie) { const id = movie.dataset.id; selMovies.has(id) ? selMovies.delete(id) : selMovies.add(id); movie.classList.toggle('selected', selMovies.has(id)); box.classList.toggle('on', selMovies.has(id)); }
+  else if (listTab() === 'collections' && colEl) { const id = colEl.dataset.col; selCols.has(id) ? selCols.delete(id) : selCols.add(id); colEl.classList.toggle('selected', selCols.has(id)); box.classList.toggle('on', selCols.has(id)); }
+  document.body.classList.toggle('selecting', selMovies.size + selCols.size > 0);
+  renderBatchBar();
+}, true);
+function renderBatchBar() {
+  const bar = $('#batchBar'), tab = listTab();
+  const set = tab === 'movies' ? selMovies : tab === 'collections' ? selCols : null;
+  // forget selections that no longer exist
+  if (set === selMovies) selMovies.forEach(id => { const m = S.items.find(x => x.id === id); if (!m || m.status !== 'pool') selMovies.delete(id); });
+  if (set === selCols) selCols.forEach(id => { if (!col(id)) selCols.delete(id); });
+  if (view !== 'list' || !set || !set.size) { bar.classList.remove('show'); return; }
+  const n = set.size, admin = isAdmin(), viewer = isViewer(), cap = wheelCap();
+  const visible = tab === 'movies' ? $$('#movieList .movie').length : $$('#colSection [data-col]').length;
+  let html = `<div class="bb-count"><b>${n}</b> selected <button class="link" data-bb="all">Select all ${visible}</button><button class="link muted-link" data-bb="clear">Clear</button></div><div class="bb-actions">`;
+  if (tab === 'movies') {
+    html += `<button class="btn sm ghost" data-bb="invite">${ic('bell')} Invite me</button><button class="btn sm ghost" data-bb="seen">${ic('eye')} I've seen them</button>`;
+    if (!viewer) html += `<div class="combo bb-combo"><input id="bbCol" placeholder="Add to collection…" autocomplete="off"><div class="combo-menu up"></div></div>
+      <select id="bbBy" class="bb-select"><option value="">Recommended by…</option>${S.users.map(u => `<option value="${esc(u.id)}">${esc(u.display_name)}</option>`).join('')}</select>`;
+    if (admin && cap) html += `<button class="btn sm ghost" data-bb="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-bb="toqueue">${ic('hourglass')} To queue</button>`;
+    if (!viewer) html += `<button class="btn sm danger" data-bb="remove">${ic('trash-2')} Remove</button>`;
+  } else {
+    if (!viewer) html += `<button class="btn sm ghost" data-bb="on">${ic('ferris-wheel')} On wheel</button><button class="btn sm ghost" data-bb="off">Off wheel</button>`;
+    if (admin && cap) html += `<button class="btn sm ghost" data-bb="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-bb="toqueue">${ic('hourglass')} To queue</button>`;
+    if (!viewer) html += `<button class="btn sm danger" data-bb="remove">${ic('trash-2')} Delete</button>`;
+    if (viewer) html += `<span class="muted small">View-only — nothing to change here</span>`;
+  }
+  bar.innerHTML = html + '</div>';
+  bar.classList.add('show');
+  const bc = $('#bbCol');
+  if (bc) combo(bc, { options: q => S.collections.filter(c => !q || c.name.toLowerCase().includes(q)).map(c => ({ id: c.id, html: `${ic('library-big')}<span class="grow">${esc(c.name)}</span><span class="muted small">${colItems(c.id).length}</span>` })), onPick: o => runBatch('tocol', o.id) });
+  $('#bbBy')?.addEventListener('change', e => { if (e.target.value) runBatch('by', e.target.value); });
+}
+async function runBatch(kind, arg) {
+  const tab = listTab();
+  const movies = [...selMovies].map(id => S.items.find(x => x.id === id)).filter(Boolean);
+  const cols = [...selCols].map(col).filter(Boolean);
+  const list = tab === 'movies' ? movies : cols;
+  const mine = list.filter(canEdit);
+  const skipped = list.length - mine.length;
+  let ops = [], label = '', after = '';
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  if (tab === 'movies') {
+    if (kind === 'invite') { ops = movies.filter(m => !meIn(inviteIds(m))).map(m => ({ op: 'item.invite', payload: { id: m.id, want: true } })); label = `wants to be invited to ${plural(movies.length, 'movie')}`; }
+    else if (kind === 'seen') { ops = movies.filter(m => !meIn(seenIds(m))).map(m => ({ op: 'item.seen', payload: { id: m.id, seen: true } })); label = `has seen ${plural(movies.length, 'movie')} before`; }
+    else if (kind === 'tocol') { const c = col(arg); ops = mine.filter(m => m.collection_id !== arg).map(m => ({ op: 'item.update', payload: { id: m.id, fields: { collection_id: arg } } })); label = `added ${plural(ops.length, 'movie')} to “${c?.name}”`; }
+    else if (kind === 'by') { ops = mine.map(m => ({ op: 'item.update', payload: { id: m.id, fields: { recommended_by: arg } } })); label = `set ${uname(arg)} as the recommender of ${plural(ops.length, 'movie')}`; }
+    else if (kind === 'remove') {
+      if (!mine.length) { toast("You can only remove movies you added or recommended", 'err'); return; }
+      if (!await confirmBox(`Remove ${plural(mine.length, 'movie')}?`, `${skipped ? `${skipped} you can't change will be skipped. ` : ''}You can undo this from the Log in one click.`, 'Remove')) return;
+      ops = mine.map(m => ({ op: 'item.delete', payload: { id: m.id } })); label = `removed ${plural(mine.length, 'movie')}`;
+    }
+  } else {
+    if (kind === 'on' || kind === 'off') { ops = mine.filter(c => !!c.on_wheel !== (kind === 'on')).map(c => ({ op: 'collection.toggle', payload: { id: c.id, on_wheel: kind === 'on' } })); label = `${kind === 'on' ? 'put' : 'took'} ${plural(mine.length, 'collection')} ${kind === 'on' ? 'on' : 'off'} the wheel`; }
+    else if (kind === 'remove') {
+      if (!mine.length) { toast('You can only delete collections you made', 'err'); return; }
+      if (!await confirmBox(`Delete ${plural(mine.length, 'collection')}?`, `Watched movies stay in history; unwatched ones are removed.${skipped ? ` ${skipped} you can't change will be skipped.` : ''} You can undo this from the Log in one click.`, 'Delete')) return;
+      ops = mine.map(c => ({ op: 'collection.delete', payload: { id: c.id } })); label = `deleted ${plural(mine.length, 'collection')}`;
+    }
+  }
+  if (kind === 'towheel' || kind === 'toqueue') {
+    const keys = new Set(tab === 'movies' ? movies.map(m => m.id) : cols.map(c => 'c:' + c.id));
+    const q = queueEntries(), selQ = q.filter(x => keys.has(x.id)), rest = q.filter(x => !keys.has(x.id)), cap = wheelCap();
+    if (!selQ.length) { toast('Those aren’t in the wheel/queue (collection movies follow their collection)'); return; }
+    rest.splice(kind === 'towheel' ? Math.max(0, Math.min(rest.length, cap - selQ.length)) : Math.min(rest.length, cap), 0, ...selQ);
+    ops = [{ op: 'queue.set', payload: { order: rest.map(x => ({ t: x.t, id: x.rid })) } }];
+    label = kind === 'towheel' ? `put ${selQ.length} on the wheel` : `sent ${selQ.length} to the queue`;
+  }
+  if (!ops.length) { toast(skipped && kind !== 'invite' && kind !== 'seen' ? 'You can only change ones you added or recommended' : 'Nothing to change — already done'); return; }
+  try {
+    await act('batch', { ops, label });
+    toast(`Done: ${label}${skipped && !['invite', 'seen', 'towheel', 'toqueue'].includes(kind) ? ` · skipped ${skipped} you can't change` : ''}`);
+    if (kind === 'remove') (tab === 'movies' ? selMovies : selCols).clear();
+    renderList();
+  } catch (e) {}
+}
+$('#batchBar').addEventListener('click', e => {
+  const b = e.target.closest('[data-bb]'); if (!b) return;
+  const k = b.dataset.bb, tab = listTab();
+  if (k === 'clear') { (tab === 'movies' ? selMovies : selCols).clear(); renderList(); return; }
+  if (k === 'all') {
+    if (tab === 'movies') $$('#movieList .movie').forEach(r => selMovies.add(r.dataset.id));
+    else $$('#colSection [data-col]').forEach(r => selCols.add(r.dataset.col));
+    renderList(); return;
+  }
+  runBatch(k);
+});
+
+// sticky queue tools + column headers sit right under the top bar
+function setStickyOffsets() {
+  const tb = $('.topbar')?.offsetHeight || 76, qt = $('.q-top');
+  document.documentElement.style.setProperty('--tb', tb + 'px');
+  document.documentElement.style.setProperty('--qtop', (qt && getComputedStyle(qt).position === 'sticky' ? qt.offsetHeight : 0) + 'px');
+}
+window.addEventListener('resize', setStickyOffsets);
 /* ---------- collection page ---------- */
 async function saveColMovies(c, movies, label) {
   await act('collection.save', { id: c.id, name: c.name, poster_url: c.poster_url, note: c.note, recommended_by: c.recommended_by, on_wheel: c.on_wheel, rec_seen: c.rec_seen, notify: c.notify, movies });
@@ -1217,6 +1329,7 @@ function renderQueue(force = false) {
     </div>
     ${admin ? `<p class="muted small q-note">Drag ${ic('list')} to move · tick several to move them together · drop on the wheel and the last one there slides to the front of the queue.</p>` : '<p class="muted small q-note">Only admins can change the order or the cap.</p>'}`;
   $$('[data-lvtoggle]', $('#queueSection')).forEach(t => t.addEventListener('click', e => { const b = e.target.closest('[data-lv]'); if (!b) return; local.listView = b.dataset.lv; saveLocal(); syncViewToggles(); renderQueue(true); }));
+  setStickyOffsets();
 }
 async function commitQueue(list, label) {
   try { await act('queue.set', { order: list.map(x => ({ t: x.t, id: x.rid })), label }); } catch (err) {}
@@ -1290,13 +1403,10 @@ window.addEventListener('pointermove', e => {
     d.target = { id: row.dataset.qid }; row.classList.add('q-drop-' + d.pos);
   } else if (colEl) { d.target = { col: colEl.dataset.qcol }; colEl.classList.add('q-drop-col'); }
   // auto-scroll the column under the pointer
-  const body = colEl?.querySelector('.q-col-body');
   clearInterval(d.scrollT);
-  if (body) {
-    const br = body.getBoundingClientRect(), edge = 50;
-    const v = e.clientY < br.top + edge ? -12 : e.clientY > br.bottom - edge ? 12 : 0;
-    if (v) d.scrollT = setInterval(() => { body.scrollTop += v; }, 16);
-  }
+  const edge = 80, h = window.innerHeight;
+  const v = e.clientY < edge + (parseInt(getComputedStyle(document.documentElement).getPropertyValue('--tb')) || 76) ? -14 : e.clientY > h - edge ? 14 : 0;
+  if (v) d.scrollT = setInterval(() => { window.scrollBy(0, v); }, 16);
 });
 window.addEventListener('pointerup', () => {
   const d = qDrag; if (!d) return;

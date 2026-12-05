@@ -326,6 +326,18 @@ const ACTIONS = {
     await t.set('settings', 'taste', { value });
     return { summary: `changed the trophy rules (strength ${value.strength}, minimums ${value.min_week}/${value.min_month}/${value.min_year})` };
   },
+  async 'batch'(t, u, p) {
+    // several changes in one go — one log entry, one undo
+    const allowed = ['item.delete', 'item.update', 'item.invite', 'item.seen', 'collection.toggle', 'collection.delete', 'queue.set'];
+    const ops = (p.ops || []).slice(0, 500);
+    if (!ops.length) fail(400, 'Nothing selected');
+    for (const o of ops) {
+      if (!allowed.includes(o.op)) fail(400, 'That action can’t be done in a batch');
+      if (u.role === 'viewer' && !['item.invite', 'item.seen'].includes(o.op)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
+      await ACTIONS[o.op](t, u, o.payload || {});
+    }
+    return { summary: clean(p.label, 200) || `changed ${ops.length} things at once` };
+  },
   async 'item.unwatch'(t, u, p) {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
     await t.set('items', item.id, { status: 'pool', watched_at: null });
@@ -615,7 +627,7 @@ async function route(req) {
   if (path === '/act' && req.method === 'POST') {
     const fn = ACTIONS[body.op];
     if (!fn) fail(400, 'Unknown action');
-    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'seen.add', 'seen.remove'].includes(body.op) && !(['user.setPassword', 'user.clearPassword'].includes(body.op) && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
+    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'seen.add', 'seen.remove', 'batch'].includes(body.op) && !(['user.setPassword', 'user.clearPassword'].includes(body.op) && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});
