@@ -146,6 +146,29 @@ const ROLES = ['member', 'viewer', 'admin'];
 const normRole = r => (ROLES.includes(r) ? r : 'member');
 const needAdmin = u => { if (!isAdmin(u)) fail(403, 'Only admins can do that'); };
 async function maxOrder(c, table, where = '') { const { rows } = await c.query(`SELECT COALESCE(MAX(sort_order),0) m FROM ${table} ${where}`); return Number(rows[0].m); }
+async function maxQueuePos(c) { return (await nextQueue(c)) - 1; }
+async function setWheelKeys(t, keys) {
+  const cur = (await getRow(t.c, 'settings', 'wheel'))?.value || {};
+  await t.set('settings', 'wheel', { value: { wheel_cap: 20, auto_fill: true, ...cur, wheel_keys: keys.slice(0, 500).map(String), mark: await maxQueuePos(t.c) } });
+}
+// Manual wheel (auto-fill off): a spot that opens stays empty, but brand-new movies/collections
+// (queue_pos above the last mark) still join the wheel while there's room.
+async function syncWheel(t) {
+  const v = (await getRow(t.c, 'settings', 'wheel'))?.value;
+  if (!v || v.auto_fill !== false) return;
+  const M = await maxQueuePos(t.c), mark = v.mark ?? M;
+  // written straight (not logged) so it never blocks undoing the change that triggered it
+  if (M <= mark) { if (v.mark == null) await rawWrite(t.c, 'settings', 'wheel', { id: 'wheel', value: { ...v, mark: M } }); return; }
+  const { rows } = await t.c.query(`SELECT k, qp FROM (
+      SELECT id AS k, queue_pos AS qp FROM mn_items WHERE status='pool' AND collection_id IS NULL
+      UNION ALL SELECT 'c:' || c.id, c.queue_pos FROM mn_collections c WHERE c.on_wheel AND EXISTS (SELECT 1 FROM mn_items i WHERE i.collection_id=c.id AND i.status='pool')
+    ) x ORDER BY qp NULLS LAST`);
+  const live = new Set(rows.map(r => r.k));
+  const keys = (v.wheel_keys || []).filter(k => live.has(k));
+  const cap = v.wheel_cap ?? 20;
+  for (const r of rows) if (Number(r.qp) > mark && !keys.includes(r.k) && (!cap || keys.length < cap)) keys.push(r.k);
+  await rawWrite(t.c, 'settings', 'wheel', { id: 'wheel', value: { ...v, wheel_keys: keys, mark: M } });
+}
 async function nextQueue(c) {
   const { rows } = await c.query('SELECT GREATEST((SELECT COALESCE(MAX(queue_pos),0) FROM mn_items), (SELECT COALESCE(MAX(queue_pos),0) FROM mn_collections)) + 1 AS n');
   return Number(rows[0].n);
@@ -311,13 +334,20 @@ const ACTIONS = {
       i++;
       if (cur.queue_pos !== i) await t.set(tbl, cur.id, { queue_pos: i });
     }
+    if (Array.isArray(p.wheel_keys)) await setWheelKeys(t, p.wheel_keys);
     return { summary: p.label || 'rearranged the queue' };
   },
   async 'settings.wheel'(t, u, p) {
     needAdmin(u);
-    const cap = Math.max(0, Math.min(500, Number(p.wheel_cap) | 0));
-    await t.set('settings', 'wheel', { value: { wheel_cap: cap } });
-    return { summary: cap ? `set the wheel cap to ${cap}` : 'removed the wheel cap' };
+    const cur = (await getRow(t.c, 'settings', 'wheel'))?.value || {};
+    const v = { wheel_cap: 20, auto_fill: true, ...cur };
+    const parts = [];
+    if ('wheel_cap' in p) { const cap = Math.max(0, Math.min(500, Number(p.wheel_cap) | 0)); if (cap !== v.wheel_cap) parts.push(cap ? `set the wheel cap to ${cap}` : 'removed the wheel cap'); v.wheel_cap = cap; }
+    if ('auto_fill' in p) { const a = p.auto_fill !== false; if (a !== v.auto_fill) parts.push(a ? 'turned on auto-fill for the wheel' : 'turned off auto-fill for the wheel'); v.auto_fill = a; }
+    if (Array.isArray(p.order)) await ACTIONS['queue.set'](t, u, { order: p.order });
+    if (Array.isArray(p.wheel_keys)) { v.wheel_keys = p.wheel_keys.slice(0, 500).map(String); v.mark = await maxQueuePos(t.c); }
+    await t.set('settings', 'wheel', { value: v });
+    return { summary: parts.join(' and ') || 'updated the wheel settings' };
   },
   async 'settings.taste'(t, u, p) {
     needAdmin(u);
@@ -631,6 +661,7 @@ async function route(req) {
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});
+      await syncWheel(t);
       if (r?.summary) await t.log(body.op.split('.')[0], r.summary);
       return r;
     });

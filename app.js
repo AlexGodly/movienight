@@ -185,9 +185,53 @@ function queueEntries() {
   }
   return out.sort((a, b) => (a.qp ?? Infinity) - (b.qp ?? Infinity) || a.at - b.at);
 }
-function onWheelAll() { const q = queueEntries(), cap = wheelCap(); return cap ? q.slice(0, cap) : q; }
-function queuedAll() { const q = queueEntries(), cap = wheelCap(); return cap ? q.slice(cap) : []; }
-function queueIndex(id) { return queueEntries().findIndex(e => e.id === id); }
+// auto-fill on: the wheel is simply the first `cap` entries, so a free spot is filled from the queue.
+// auto-fill off: the wheel is the saved set of keys; a spot that opens stays empty (new movies still join if there's room).
+const autoFill = () => S.settings?.wheel?.auto_fill !== false;
+const hasQueue = () => !!wheelCap() || !autoFill();
+function wheelSplit() {
+  const q = queueEntries(), cap = wheelCap();
+  if (autoFill()) return cap ? { wheel: q.slice(0, cap), queue: q.slice(cap) } : { wheel: q, queue: [] };
+  const keys = new Set(S.settings?.wheel?.wheel_keys || []);
+  let wheel = q.filter(e => keys.has(e.id));
+  if (cap) wheel = wheel.slice(0, cap);
+  const w = new Set(wheel.map(e => e.id));
+  return { wheel, queue: q.filter(e => !w.has(e.id)) };
+}
+function onWheelAll() { return wheelSplit().wheel; }
+function queuedAll() { return wheelSplit().queue; }
+function displayList() { const { wheel, queue } = wheelSplit(); return [...wheel, ...queue]; }
+// 1-based spot in the queue, or 0 if it's on the wheel / not in it
+function queueNo(id) { const i = queuedAll().findIndex(e => e.id === id); return i + 1; }
+function isOnWheel(id) { return onWheelAll().some(e => e.id === id); }
+// Plan moving entries to the wheel or the queue (optionally at a spot in the list without them).
+// Returns { order, wheel_keys? } for queue.set, or { blocked } when auto-fill would undo it.
+function planMove(ids, dest, at = null) {
+  const idSet = new Set(ids), cap = wheelCap(), { wheel, queue } = wheelSplit();
+  const all = [...wheel, ...queue], moved = all.filter(e => idSet.has(e.id));
+  if (!moved.length) return null;
+  const L = all.filter(e => !idSet.has(e.id));
+  const toOrder = list => list.map(x => ({ t: x.t, id: x.rid }));
+  if (autoFill()) {
+    if (at == null) at = dest === 'wheel' ? Math.max(0, Math.min(L.length, (cap || L.length) - moved.length)) : Math.min(L.length, cap || L.length);
+    L.splice(Math.max(0, Math.min(L.length, at)), 0, ...moved);
+    if (dest === 'queue' && cap && L.findIndex(e => idSet.has(e.id)) < cap) return { blocked: true };
+    return { order: toOrder(L) };
+  }
+  const W = new Set(wheel.filter(e => !idSet.has(e.id)).map(e => e.id)), wn = W.size;
+  if (at == null) at = dest === 'wheel' ? wn : L.length;
+  at = dest === 'wheel' ? Math.min(at, wn) : Math.max(at, wn);
+  L.splice(Math.min(at, L.length), 0, ...moved);
+  if (dest === 'wheel') moved.forEach(e => W.add(e.id));
+  if (cap && W.size > cap) { // wheel overflows: the last ones that weren't moved slide to the front of the queue
+    let extra = W.size - cap;
+    for (let i = L.length - 1; i >= 0 && extra > 0; i--) if (W.has(L[i].id) && !idSet.has(L[i].id)) { W.delete(L[i].id); extra--; }
+    for (let i = L.length - 1; i >= 0 && extra > 0; i--) if (W.has(L[i].id)) { W.delete(L[i].id); extra--; }
+  }
+  const out = [...L.filter(e => W.has(e.id)), ...L.filter(e => !W.has(e.id))];
+  return { order: toOrder(out), wheel_keys: out.filter(e => W.has(e.id)).map(e => e.id) };
+}
+const ROOM_MSG = 'There’s room on the wheel, so auto-fill would put it right back — turn off “Auto-fill wheel” to keep spots empty';
 function wheelEntries() {
   if (wheelEntriesOverride) return wheelEntriesOverride;
   return onWheelAll().filter(e => !skipped.has(e.id));
@@ -880,9 +924,9 @@ $('#cDelete').addEventListener('click', async () => {
 
 /* ---------- list views ---------- */
 function queueBadge(m) {
-  if (m.status !== 'pool' || m.collection_id || !wheelCap()) return '';
-  const qi = queueIndex(m.id) - wheelCap();
-  return qi >= 0 ? `<span class="badge queued" title="Waiting in the queue — it goes on the wheel when a spot opens">${ic('hourglass')} Queue #${qi + 1}</span>` : '';
+  if (m.status !== 'pool' || m.collection_id || !hasQueue()) return '';
+  const qn = queueNo(m.id);
+  return qn ? `<span class="badge queued" title="Waiting in the queue${autoFill() ? ' — it goes on the wheel when a spot opens' : ''}">${ic('hourglass')} Queue #${qn}</span>` : '';
 }
 function gridCard(m, { mode = 'pool' } = {}) {
   if (mode === 'seen' || m.status === 'seen') return seenCard(m);
@@ -893,7 +937,7 @@ function gridCard(m, { mode = 'pool' } = {}) {
     <div class="gposter" style="--c:${esc(userColor(m.recommended_by))}">
       ${purl ? img(purl, 'poster-img', m.title) : ''}<span class="poster-fallback">${esc(m.title)}</span>
       ${mode === 'history' ? `<span class="gscore ${a == null ? 'none' : ''}">${a == null ? '—' : fmt(a)}</span>` : ''}
-      ${mode === 'pool' && queueBadge(m) ? `<span class="gq">${ic('hourglass')}${queueIndex(m.id) - wheelCap() + 1}</span>` : ''}
+      ${mode === 'pool' && queueBadge(m) ? `<span class="gq">${ic('hourglass')}${queueNo(m.id)}</span>` : ''}
       ${c ? `<span class="gcol">${ic('library-big')} ${colItems(c.id).indexOf(m) + 1}/${colItems(c.id).length}</span>` : ''}
       <div class="gover">
         ${mode === 'history'
@@ -982,8 +1026,8 @@ function colStatus(c) {
   if (!colItems(c.id).length) return { cls: 'off', html: 'Empty' };
   if (!nextOf(c.id)) return { cls: 'done', html: `${ic('check')} All watched` };
   if (!c.on_wheel) return { cls: 'off', html: 'Off the wheel' };
-  const i = queueIndex('c:' + c.id), cap = wheelCap();
-  return !cap || i < cap ? { cls: 'on', html: `${ic('ferris-wheel')} On the wheel` } : { cls: 'queued', html: `${ic('hourglass')} Queue #${i - cap + 1}` };
+  const qn = queueNo('c:' + c.id);
+  return !qn ? { cls: 'on', html: `${ic('ferris-wheel')} On the wheel` } : { cls: 'queued', html: `${ic('hourglass')} Queue #${qn}` };
 }
 function colCardHtml(c) {
   const list = colItems(c.id), done = list.filter(m => m.status === 'watched').length, next = nextOf(c.id);
@@ -1077,11 +1121,11 @@ function renderBatchBar() {
     html += `<button class="btn sm ghost" data-bb="invite">${ic('bell')} Invite me</button><button class="btn sm ghost" data-bb="seen">${ic('eye')} I've seen them</button>`;
     if (!viewer) html += `<div class="combo bb-combo"><input id="bbCol" placeholder="Add to collection…" autocomplete="off"><div class="combo-menu up"></div></div>
       <select id="bbBy" class="bb-select"><option value="">Recommended by…</option>${S.users.map(u => `<option value="${esc(u.id)}">${esc(u.display_name)}</option>`).join('')}</select>`;
-    if (admin && cap) html += `<button class="btn sm ghost" data-bb="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-bb="toqueue">${ic('hourglass')} To queue</button>`;
+    if (admin && hasQueue()) html += `<button class="btn sm ghost" data-bb="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-bb="toqueue">${ic('hourglass')} To queue</button>`;
     if (!viewer) html += `<button class="btn sm danger" data-bb="remove">${ic('trash-2')} Remove</button>`;
   } else {
     if (!viewer) html += `<button class="btn sm ghost" data-bb="on">${ic('ferris-wheel')} On wheel</button><button class="btn sm ghost" data-bb="off">Off wheel</button>`;
-    if (admin && cap) html += `<button class="btn sm ghost" data-bb="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-bb="toqueue">${ic('hourglass')} To queue</button>`;
+    if (admin && hasQueue()) html += `<button class="btn sm ghost" data-bb="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-bb="toqueue">${ic('hourglass')} To queue</button>`;
     if (!viewer) html += `<button class="btn sm danger" data-bb="remove">${ic('trash-2')} Delete</button>`;
     if (viewer) html += `<span class="muted small">View-only — nothing to change here</span>`;
   }
@@ -1119,12 +1163,13 @@ async function runBatch(kind, arg) {
     }
   }
   if (kind === 'towheel' || kind === 'toqueue') {
-    const keys = new Set(tab === 'movies' ? movies.map(m => m.id) : cols.map(c => 'c:' + c.id));
-    const q = queueEntries(), selQ = q.filter(x => keys.has(x.id)), rest = q.filter(x => !keys.has(x.id)), cap = wheelCap();
-    if (!selQ.length) { toast('Those aren’t in the wheel/queue (collection movies follow their collection)'); return; }
-    rest.splice(kind === 'towheel' ? Math.max(0, Math.min(rest.length, cap - selQ.length)) : Math.min(rest.length, cap), 0, ...selQ);
-    ops = [{ op: 'queue.set', payload: { order: rest.map(x => ({ t: x.t, id: x.rid })) } }];
-    label = kind === 'towheel' ? `put ${selQ.length} on the wheel` : `sent ${selQ.length} to the queue`;
+    const keys = tab === 'movies' ? movies.map(m => m.id) : cols.map(c => 'c:' + c.id);
+    const plan = planMove(keys, kind === 'towheel' ? 'wheel' : 'queue');
+    if (!plan) { toast('Those aren’t in the wheel/queue (collection movies follow their collection)'); return; }
+    if (plan.blocked) { toast(ROOM_MSG); return; }
+    const k = queueEntries().filter(x => keys.includes(x.id)).length;
+    ops = [{ op: 'queue.set', payload: plan }];
+    label = kind === 'towheel' ? `put ${k} on the wheel` : `sent ${k} to the queue`;
   }
   if (!ops.length) { toast(skipped && kind !== 'invite' && kind !== 'seen' ? 'You can only change ones you added or recommended' : 'Nothing to change — already done'); return; }
   try {
@@ -1170,7 +1215,7 @@ function renderCollectionPage() {
   const tab = ['all', 'watched', 'todo'].includes(colPageTab) ? colPageTab : 'all';
   const shown = list.filter(m => tab === 'all' || (tab === 'watched' ? m.status === 'watched' : m.status !== 'watched'));
   const grid = local.listView === 'grid';
-  const qi = queueIndex('c:' + c.id), cap = wheelCap();
+  const onWh = isOnWheel('c:' + c.id);
   el.innerHTML = `
     <a class="back-link" href="#list">${ic('chevron-up')} Back to the list</a>
     <div class="col-hero" style="--c:${esc(userColor(c.recommended_by))}">
@@ -1184,7 +1229,7 @@ function renderCollectionPage() {
         <div class="col-hero-actions">
           ${editable ? `<button class="btn ghost" data-cp="edit">${ic('pencil')} Edit</button>
             <label class="toggle"><input type="checkbox" data-cp="wheel" ${c.on_wheel ? 'checked' : ''}><span></span> On the wheel</label>` : ''}
-          ${admin && c.on_wheel && next && cap ? (qi < cap ? `<button class="btn ghost" data-cp="toqueue">${ic('hourglass')} Send to queue</button>` : `<button class="btn gold" data-cp="towheel">${ic('ferris-wheel')} Put on wheel</button>`) : ''}
+          ${admin && c.on_wheel && next && hasQueue() ? (onWh ? `<button class="btn ghost" data-cp="toqueue">${ic('hourglass')} Send to queue</button>` : `<button class="btn gold" data-cp="towheel">${ic('ferris-wheel')} Put on wheel</button>`) : ''}
         </div>
       </div>
     </div>
@@ -1239,9 +1284,9 @@ $('#colPage').addEventListener('click', async e => {
   if (cp) {
     if (cp.dataset.cp === 'edit') openCollection(c.id);
     else if (cp.dataset.cp === 'towheel' || cp.dataset.cp === 'toqueue') {
-      const listQ = queueEntries(), i = listQ.findIndex(x => x.id === 'c:' + c.id), cap = wheelCap(); if (i < 0) return;
-      const [ent] = listQ.splice(i, 1); listQ.splice(cp.dataset.cp === 'towheel' ? cap - 1 : cap, 0, ent);
-      act('queue.set', { order: listQ.map(x => ({ t: x.t, id: x.rid })), label: cp.dataset.cp === 'towheel' ? `put “${c.name}” on the wheel` : `took “${c.name}” off the wheel` }).catch(() => {});
+      const plan = planMove(['c:' + c.id], cp.dataset.cp === 'towheel' ? 'wheel' : 'queue'); if (!plan) return;
+      if (plan.blocked) { toast(ROOM_MSG); return; }
+      act('queue.set', { ...plan, label: cp.dataset.cp === 'towheel' ? `put “${c.name}” on the wheel` : `took “${c.name}” off the wheel` }).catch(() => {});
     }
     return;
   }
@@ -1288,15 +1333,15 @@ function renderQueue(force = false) {
   if (qDrag?.started) return;
   const ae = document.activeElement;
   if (!force && ae && $('#queueSection').contains(ae) && /INPUT/.test(ae.tagName) && ae.type !== 'checkbox') return;
-  const all = queueEntries(), cap = wheelCap(), admin = isAdmin();
+  const cap = wheelCap(), admin = isAdmin(), auto = autoFill(), split = wheelSplit(), all = [...split.wheel, ...split.queue], showQ = hasQueue();
   qSel.forEach(id => { if (!all.some(e => e.id === id)) qSel.delete(id); });
   const q = qSearch.trim().toLowerCase();
   const match = e => !q || e.label.toLowerCase().includes(q) || e.item.title.toLowerCase().includes(q) || uname(e.kind === 'col' ? e.col.recommended_by : e.item.recommended_by).toLowerCase().includes(q);
-  const onW = cap ? all.slice(0, cap) : all, inQ = cap ? all.slice(cap) : [];
+  const onW = split.wheel, inQ = split.queue;
   const col = (title, icon, items, offset, onWheel, count) => `
     <div class="q-col ${onWheel ? 'wheel' : 'queue'}" data-qcol="${onWheel ? 'wheel' : 'queue'}">
       <div class="q-col-head">${ic(icon)} ${title} <span class="pill">${count}</span></div>
-      <div class="q-col-body ${local.listView === 'grid' ? 'tiles' : ''}">${items.map((e, i) => match(e) ? qItem(e, i + offset, onWheel) : '').join('') || `<p class="muted small q-empty">${q ? 'No matches' : onWheel ? 'Nothing on the wheel' : 'The queue is empty — everything fits on the wheel'}</p>`}</div>
+      <div class="q-col-body ${local.listView === 'grid' ? 'tiles' : ''}">${items.map((e, i) => match(e) ? qItem(e, i + offset, onWheel) : '').join('') || `<p class="muted small q-empty">${q ? 'No matches' : onWheel ? 'Nothing on the wheel' : auto ? 'The queue is empty — everything fits on the wheel' : 'The queue is empty'}</p>`}</div>
     </div>`;
   const n = qSel.size;
   $('#queueSection').innerHTML = `
@@ -1308,34 +1353,45 @@ function renderQueue(force = false) {
           <input type="number" id="capVal" min="1" max="500" value="${cap || 20}" ${cap ? '' : 'disabled'}>
           <button class="btn sm gold">Save</button>
         </form>` : `<span>Wheel cap: <b>${cap || 'none'}</b></span>`}
-        <span class="muted small q-cap-help">A collection counts as 1. The queue moves up when a movie gets watched.</span>
+        ${admin ? `<label class="toggle sm" title="When a movie gets watched or removed, the next one in the queue takes its spot"><input type="checkbox" id="autoFill" ${auto ? 'checked' : ''}><span></span> Auto-fill wheel</label>` : `<span>Auto-fill: <b>${auto ? 'on' : 'off'}</b></span>`}
+        <span class="muted small q-cap-help">A collection counts as 1. ${auto ? 'The queue moves up when a movie gets watched.' : 'Auto-fill is off — when a movie gets watched its spot stays empty until you put one on.'}${!auto && cap && onW.length < cap ? ` <b>${cap - onW.length} free spot${cap - onW.length === 1 ? '' : 's'}</b>` : ''}</span>
       </div>
       <div class="q-tools">
         <input class="search" id="qSearch" placeholder="Find a movie…" value="${esc(qSearch)}" autocomplete="off">
         <div class="segmented view-toggle" data-lvtoggle><button data-lv="list" class="${local.listView === 'grid' ? '' : 'active'}">${ic('list')} List</button><button data-lv="grid" class="${local.listView === 'grid' ? 'active' : ''}">${ic('layout-grid')} Grid</button></div>
-        ${admin && cap && inQ.length > 1 ? `<button class="btn sm ghost" data-qa="shuffle">${ic('shuffle')} Shuffle queue</button><button class="btn sm ghost" data-qa="oldest">${ic('arrow-down-a-z')} Oldest first</button>` : ''}
+        ${admin && inQ.length > 1 ? `<button class="btn sm ghost" data-qa="shuffle">${ic('shuffle')} Shuffle queue</button><button class="btn sm ghost" data-qa="oldest">${ic('arrow-down-a-z')} Oldest first</button>` : ''}
       </div>
       ${admin ? `<div class="q-selbar${n ? ' show' : ''}">
         <b>${n} selected</b>
-        ${cap ? `<button class="btn sm gold" data-qa="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-qa="toqueue">${ic('hourglass')} To queue</button>` : ''}
+        ${showQ ? `<button class="btn sm gold" data-qa="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-qa="toqueue">${ic('hourglass')} To queue</button>` : ''}
         ${n === 2 ? `<button class="btn sm ghost" data-qa="swap">${ic('shuffle')} Swap</button>` : ''}
         <span class="q-moveto">Move to #<input type="number" id="qMoveTo" min="1" max="${all.length}" placeholder="1"><button class="btn sm ghost" data-qa="moveto">Go</button></span>
         <button class="link" data-qa="clear">Clear</button>
       </div>` : ''}
     </div>
-    <div class="q-board${cap ? '' : ' single'}">
+    <div class="q-board${showQ ? '' : ' single'}">
       ${col('On the wheel', 'ferris-wheel', onW, 0, true, `${onW.length}${cap ? ' / ' + cap : ''}`)}
-      ${cap ? col('Waiting in the queue', 'hourglass', inQ, onW.length, false, inQ.length) : ''}
+      ${showQ ? col('Waiting in the queue', 'hourglass', inQ, onW.length, false, inQ.length) : ''}
     </div>
-    ${admin ? `<p class="muted small q-note">Drag ${ic('list')} to move · tick several to move them together · drop on the wheel and the last one there slides to the front of the queue.</p>` : '<p class="muted small q-note">Only admins can change the order or the cap.</p>'}`;
+    ${admin ? `<p class="muted small q-note">Drag ${ic('list')} to move · tick several to move them together · drop on a full wheel and the last one there slides to the front of the queue.</p>` : '<p class="muted small q-note">Only admins can change the order or the cap.</p>'}`;
   $$('[data-lvtoggle]', $('#queueSection')).forEach(t => t.addEventListener('click', e => { const b = e.target.closest('[data-lv]'); if (!b) return; local.listView = b.dataset.lv; saveLocal(); syncViewToggles(); renderQueue(true); }));
   setStickyOffsets();
 }
-async function commitQueue(list, label) {
-  try { await act('queue.set', { order: list.map(x => ({ t: x.t, id: x.rid })), label }); } catch (err) {}
+async function commitPlan(plan, label, clearSel = false) {
+  if (!plan) return;
+  if (plan.blocked) { toast(ROOM_MSG); return; }
+  if (clearSel) qSel.clear();
+  try { await act('queue.set', { ...plan, label }); } catch (err) {}
 }
 $('#queueSection').addEventListener('change', e => {
   if (e.target.id === 'capOn') $('#capVal').disabled = !e.target.checked;
+  if (e.target.id === 'autoFill') {
+    const on = e.target.checked;
+    (on ? act('settings.wheel', { auto_fill: true, order: displayList().map(x => ({ t: x.t, id: x.rid })) })
+        : act('settings.wheel', { auto_fill: false, wheel_keys: onWheelAll().map(x => x.id) }))
+      .then(() => toast(on ? 'Auto-fill on — the next in the queue takes any free spot' : 'Auto-fill off — free spots stay empty until you fill them'))
+      .catch(() => { e.target.checked = !on; });
+  }
   if (e.target.matches('[data-qsel]')) { const id = e.target.closest('[data-qid]').dataset.qid; e.target.checked ? qSel.add(id) : qSel.delete(id); renderQueue(true); }
 });
 $('#queueSection').addEventListener('input', e => {
@@ -1347,31 +1403,38 @@ $('#queueSection').addEventListener('submit', async e => {
   if (e.target.id !== 'capForm') return;
   e.preventDefault();
   const cap = $('#capOn').checked ? Math.max(1, Math.min(500, +$('#capVal').value || 20)) : 0;
-  try { await act('settings.wheel', { wheel_cap: cap }); toast(cap ? `The wheel now holds ${cap}` : 'No cap — everything is on the wheel'); } catch (err) {}
+  const extra = autoFill() ? {} : { wheel_keys: onWheelAll().map(x => x.id).slice(0, cap || undefined) };
+  try { await act('settings.wheel', { wheel_cap: cap, ...extra }); toast(cap ? `The wheel now holds ${cap}` : 'No cap — everything is on the wheel'); } catch (err) {}
 });
 $('#queueSection').addEventListener('click', async e => {
-  const cap = wheelCap();
   const quick = e.target.closest('[data-q]');
   if (quick) {
-    const list = queueEntries(), i = list.findIndex(x => x.id === quick.closest('[data-qid]').dataset.qid); if (i < 0) return;
-    const [ent] = list.splice(i, 1);
+    const id = quick.closest('[data-qid]').dataset.qid, ent = queueEntries().find(x => x.id === id); if (!ent) return;
     const toW = quick.dataset.q === 'towheel';
-    list.splice(Math.min(list.length, toW ? cap - 1 : cap), 0, ent);
-    return commitQueue(list, toW ? `put “${ent.label}” on the wheel` : `took “${ent.label}” off the wheel`);
+    return commitPlan(planMove([id], toW ? 'wheel' : 'queue'), toW ? `put “${ent.label}” on the wheel` : `took “${ent.label}” off the wheel`);
   }
   const a = e.target.closest('[data-qa]'); if (!a) return;
-  let list = queueEntries();
-  const sel = list.filter(x => qSel.has(x.id));
-  const rest = () => list.filter(x => !qSel.has(x.id));
-  const done = (l, label) => { qSel.clear(); return commitQueue(l, label); };
+  const { wheel, queue } = wheelSplit(), list = [...wheel, ...queue], wn = wheel.length;
+  const sel = list.filter(x => qSel.has(x.id)), ids = sel.map(x => x.id);
+  const done = (plan, label) => commitPlan(plan, label, true);
+  const order = l => ({ order: l.map(x => ({ t: x.t, id: x.rid })) });
   switch (a.dataset.qa) {
     case 'clear': qSel.clear(); renderQueue(true); return;
-    case 'towheel': { const r = rest(); r.splice(Math.max(0, Math.min(r.length, cap - sel.length)), 0, ...sel); return done(r, `put ${sel.length} on the wheel`); }
-    case 'toqueue': { const r = rest(); r.splice(Math.min(r.length, cap), 0, ...sel); return done(r, `sent ${sel.length} to the queue`); }
-    case 'swap': { if (sel.length !== 2) return; const i = list.indexOf(sel[0]), j = list.indexOf(sel[1]); [list[i], list[j]] = [list[j], list[i]]; return done(list, `swapped “${sel[0].label}” and “${sel[1].label}”`); }
-    case 'moveto': { const n = Math.max(1, Math.min(list.length, +$('#qMoveTo').value || 0)); if (!$('#qMoveTo').value) { toast('Type a position number'); return; } const r = rest(); r.splice(Math.min(r.length, n - 1), 0, ...sel); return done(r, `moved ${sel.length} to #${n}`); }
-    case 'shuffle': { const head = list.slice(0, cap), tail = shuffled(list.slice(cap)); return commitQueue([...head, ...tail], 'shuffled the queue'); }
-    case 'oldest': { const head = list.slice(0, cap), tail = list.slice(cap).sort((x, y) => x.at - y.at); return commitQueue([...head, ...tail], 'sorted the queue oldest first'); }
+    case 'towheel': return done(planMove(ids, 'wheel'), `put ${sel.length} on the wheel`);
+    case 'toqueue': return done(planMove(ids, 'queue'), `sent ${sel.length} to the queue`);
+    case 'swap': {
+      if (sel.length !== 2) return;
+      const i = list.indexOf(sel[0]), j = list.indexOf(sel[1]); [list[i], list[j]] = [list[j], list[i]];
+      return done(autoFill() ? order(list) : { ...order(list), wheel_keys: list.slice(0, wn).map(x => x.id) }, `swapped “${sel[0].label}” and “${sel[1].label}”`);
+    }
+    case 'moveto': {
+      if (!$('#qMoveTo').value) { toast('Type a position number'); return; }
+      const n = Math.max(1, Math.min(list.length, +$('#qMoveTo').value || 0));
+      const wnLeft = wheel.filter(x => !qSel.has(x.id)).length, boundary = autoFill() ? (wheelCap() || list.length) : wnLeft;
+      return done(planMove(ids, n - 1 < boundary ? 'wheel' : 'queue', n - 1), `moved ${sel.length} to #${n}`);
+    }
+    case 'shuffle': return commitPlan(order([...wheel, ...shuffled(queue)]), 'shuffled the queue');
+    case 'oldest': return commitPlan(order([...wheel, ...queue.slice().sort((x, y) => x.at - y.at)]), 'sorted the queue oldest first');
   }
 });
 // drag & drop (mouse + touch) using pointer events on the grip
@@ -1400,7 +1463,7 @@ window.addEventListener('pointermove', e => {
   if (row && row !== d.el) {
     const r = row.getBoundingClientRect(), tile = row.classList.contains('q-tile');
     d.pos = (tile ? e.clientX < r.left + r.width / 2 : e.clientY < r.top + r.height / 2) ? 'before' : 'after';
-    d.target = { id: row.dataset.qid }; row.classList.add('q-drop-' + d.pos);
+    d.target = { id: row.dataset.qid, colOf: row.closest('[data-qcol]')?.dataset.qcol || 'wheel' }; row.classList.add('q-drop-' + d.pos);
   } else if (colEl) { d.target = { col: colEl.dataset.qcol }; colEl.classList.add('q-drop-col'); }
   // auto-scroll the column under the pointer
   clearInterval(d.scrollT);
@@ -1414,14 +1477,15 @@ window.addEventListener('pointerup', () => {
   d.ghost?.remove(); document.body.classList.remove('q-is-dragging');
   $$('.q-dragging, .q-drop-before, .q-drop-after, .q-drop-col').forEach(x => x.classList.remove('q-dragging', 'q-drop-before', 'q-drop-after', 'q-drop-col'));
   if (!d.started || !d.target) return;
-  const list = queueEntries(), cap = wheelCap(), i = list.findIndex(x => x.id === d.id); if (i < 0) return;
+  const list = displayList(), i = list.findIndex(x => x.id === d.id); if (i < 0) return;
   const [ent] = list.splice(i, 1);
-  let at;
-  if (d.target.id) { const t = list.findIndex(x => x.id === d.target.id); if (t < 0) return; at = d.pos === 'before' ? t : t + 1; }
-  else at = d.target.col === 'wheel' && cap ? Math.min(list.length, cap - 1) : list.length;
-  if (at === i) return;
-  list.splice(at, 0, ent);
-  commitQueue(list, `moved “${ent.label}” to #${at + 1}`);
+  let at = null, dest = d.target.col;
+  if (d.target.id) { const t = list.findIndex(x => x.id === d.target.id); if (t < 0) return; at = d.pos === 'before' ? t : t + 1; dest = d.target.colOf; }
+  else if (dest === 'queue') at = list.length;
+  const wasOn = isOnWheel(ent.id);
+  if (at === i && (dest === 'wheel') === wasOn) return;
+  const label = dest === 'wheel' && !wasOn ? `put “${ent.label}” on the wheel` : dest === 'queue' && wasOn ? `took “${ent.label}” off the wheel` : `moved “${ent.label}” to #${(at ?? i) + 1}`;
+  commitPlan(planMove([ent.id], dest, at), label);
 });
 $('#queueLine').addEventListener('click', () => { local.listTab = 'queue'; saveLocal(); });
 $('#listTabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (!b) return; local.listTab = b.dataset.tab; saveLocal(); renderList(); });
