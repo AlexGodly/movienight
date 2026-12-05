@@ -1007,3 +1007,9 @@ body.selecting main { padding-bottom: 110px; }
 }
 .q-col-head { box-shadow: 0 -14px 0 0 #09090d; }
 .q-top { box-shadow: 0 -12px 0 0 #09090d, 0 10px 0 0 #09090d; }
+
+/* wheel & queue columns always match in height, so the shorter one is a big drop target */
+.q-board { align-items: stretch; }
+.q-col { display: flex; flex-direction: column; }
+.q-col-body { flex: 1 1 auto; }
+.q-col-body.tiles { align-content: start; }
