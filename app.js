@@ -18,7 +18,7 @@ const initials = n => (n || '?').trim().split(/\s+/).map(w => [...w][0]).slice(0
 const ts = d => (d ? Date.parse(d) : 0);
 
 /* ---------- state ---------- */
-let S = { version: 0, users: [], items: [], collections: [], log: [], me: null };
+let S = { version: 0, users: [], items: [], collections: [], log: [], settings: {}, me: null };
 let token = lsGet(TOKEN_KEY);
 let local = { sound: true, confetti: true, ignoreSelf: false, listView: 'list', spinMode: 'wheel', listTab: 'movies', ...(safeJSON(lsGet(LOCAL_KEY)) || {}) };
 let skipped = new Set();
@@ -27,7 +27,7 @@ let spinning = false;
 let rotation = 0;
 let boardSort = 'avg', boardPeriod = 'week', periodOffset = 0;
 let charts = {};
-let view = 'wheel', profileId = null;
+let view = 'wheel', profileId = null, profileTab = 'wheel', lastProfileId = null;
 
 function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function lsSet(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
@@ -53,7 +53,7 @@ async function api(path, body) {
 }
 function applyState(d) {
   if (!d || d.unchanged) { if (d?.me) S.me = d.me; return false; }
-  for (const k of ['version', 'users', 'items', 'collections', 'log', 'me']) if (k in d) S[k] = d[k];
+  for (const k of ['version', 'users', 'items', 'collections', 'log', 'settings', 'me']) if (k in d) S[k] = d[k];
   return true;
 }
 let busy = 0;
@@ -173,15 +173,24 @@ const col = id => S.collections.find(c => c.id === id);
 const canEdit = x => !isViewer() && (isAdmin() || x.added_by === S.me?.id || x.recommended_by === S.me?.id);
 const userColor = id => user(id)?.color || '#55535c';
 let wheelEntriesOverride = null;
-function wheelEntries() {
-  if (wheelEntriesOverride) return wheelEntriesOverride;
-  const out = pool().map(m => ({ kind: 'item', id: m.id, label: m.title, item: m }));
+// queue: every standalone movie + every collection (on wheel, with a next movie), in queue order.
+// The first `wheel_cap` entries are on the wheel, the rest wait in the queue.
+const wheelCap = () => { const c = S.settings?.wheel?.wheel_cap; return c == null ? 20 : c; };
+function queueEntries() {
+  const out = pool().map(m => ({ kind: 'item', t: 'items', id: m.id, rid: m.id, label: m.title, item: m, qp: m.queue_pos, at: ts(m.added_at) }));
   for (const c of S.collections) {
     if (!c.on_wheel) continue;
     const n = nextOf(c.id);
-    if (n) out.push({ kind: 'col', id: 'c:' + c.id, label: c.name, item: n, col: c });
+    if (n) out.push({ kind: 'col', t: 'collections', id: 'c:' + c.id, rid: c.id, label: c.name, item: n, col: c, qp: c.queue_pos, at: ts(c.added_at) });
   }
-  return out.filter(e => !skipped.has(e.id));
+  return out.sort((a, b) => (a.qp ?? Infinity) - (b.qp ?? Infinity) || a.at - b.at);
+}
+function onWheelAll() { const q = queueEntries(), cap = wheelCap(); return cap ? q.slice(0, cap) : q; }
+function queuedAll() { const q = queueEntries(), cap = wheelCap(); return cap ? q.slice(cap) : []; }
+function queueIndex(id) { return queueEntries().findIndex(e => e.id === id); }
+function wheelEntries() {
+  if (wheelEntriesOverride) return wheelEntriesOverride;
+  return onWheelAll().filter(e => !skipped.has(e.id));
 }
 function avgOf(m, excludeId = null) {
   const vals = Object.entries(m.ratings || {}).filter(([k, v]) => v > 0 && k !== excludeId).map(([, v]) => v);
@@ -266,9 +275,18 @@ function inviteIds(m) {
   for (const k of Object.keys(m.invites || {})) if (k !== m.recommended_by && user(k)) out.push(k);
   return out;
 }
+let _psFor = null, _ps = null;
+function personalSeenMap() { // title -> users who logged it in their personal seen list
+  if (_psFor === S.items) return _ps;
+  _ps = new Map();
+  for (const m of S.items) if (m.status === 'seen') { const k = m.title.trim().toLowerCase(); if (!_ps.has(k)) _ps.set(k, new Set()); _ps.get(k).add(m.added_by); }
+  _psFor = S.items; return _ps;
+}
 function seenIds(m) {
+  if (m.status === 'seen') return user(m.added_by) ? [m.added_by] : [];
   const out = m.rec_seen && m.recommended_by ? [m.recommended_by] : [];
   for (const k of Object.keys(m.seen_by || {})) if (k !== m.recommended_by && user(k)) out.push(k);
+  for (const k of personalSeenMap().get(m.title.trim().toLowerCase()) || []) if (!out.includes(k) && user(k)) out.push(k);
   return out;
 }
 const meIn = (ids) => ids.includes(S.me?.id);
@@ -277,10 +295,10 @@ function stack(ids, max = 4) {
   const names = ids.map(uname).join(', ');
   return `<span class="stack" title="${esc(names)}">${ids.slice(0, max).map(id => avatar(id)).join('')}${ids.length > max ? `<span class="more">+${ids.length - max}</span>` : ''}</span>`;
 }
-function mineToggles(m, { big = false } = {}) {
+function mineToggles(m, { big = false, seenOnly = false } = {}) {
   const inv = meIn(inviteIds(m)), seen = meIn(seenIds(m));
   return `<span class="mine${big ? ' big' : ''}">
-    <button class="mtog${inv ? ' on' : ''}" data-mine="invite" title="${inv ? "You'll be invited — click to undo" : 'Invite me to the watch party for this one'}">${ic(inv ? 'bell' : 'bell-off')}<span>${inv ? "I'm in" : 'Invite me'}</span></button>
+    ${seenOnly ? '' : `<button class="mtog${inv ? ' on' : ''}" data-mine="invite" title="${inv ? "You'll be invited — click to undo" : 'Invite me to the watch party for this one'}">${ic(inv ? 'bell' : 'bell-off')}<span>${inv ? "I'm in" : 'Invite me'}</span></button>`}
     <button class="mtog${seen ? ' on seen' : ''}" data-mine="seen" title="${seen ? 'You saw it before (personal — the movie stays on the wheel). Click to undo' : 'You saw this before on your own. It stays on the wheel for movie night.'}">${ic(seen ? 'check' : 'eye')}<span>${seen ? 'Seen before' : "I've seen it before"}</span></button>
   </span>`;
 }
@@ -858,7 +876,13 @@ $('#cDelete').addEventListener('click', async () => {
 });
 
 /* ---------- list views ---------- */
+function queueBadge(m) {
+  if (m.status !== 'pool' || m.collection_id || !wheelCap()) return '';
+  const qi = queueIndex(m.id) - wheelCap();
+  return qi >= 0 ? `<span class="badge queued" title="Waiting in the queue — it goes on the wheel when a spot opens">${ic('hourglass')} Queue #${qi + 1}</span>` : '';
+}
 function gridCard(m, { mode = 'pool' } = {}) {
+  if (mode === 'seen' || m.status === 'seen') return seenCard(m);
   const editable = canEdit(m), c = m.collection_id ? col(m.collection_id) : null;
   const a = avgOf(m);
   const purl = m.poster_url || c?.poster_url;
@@ -866,10 +890,11 @@ function gridCard(m, { mode = 'pool' } = {}) {
     <div class="gposter" style="--c:${esc(userColor(m.recommended_by))}">
       ${purl ? img(purl, 'poster-img', m.title) : ''}<span class="poster-fallback">${esc(m.title)}</span>
       ${mode === 'history' ? `<span class="gscore ${a == null ? 'none' : ''}">${a == null ? '—' : fmt(a)}</span>` : ''}
+      ${mode === 'pool' && queueBadge(m) ? `<span class="gq">${ic('hourglass')}${queueIndex(m.id) - wheelCap() + 1}</span>` : ''}
       ${c ? `<span class="gcol">${ic('library-big')} ${colItems(c.id).indexOf(m) + 1}/${colItems(c.id).length}</span>` : ''}
       <div class="gover">
         ${mode === 'history'
-          ? (isViewer() ? '' : `<button class="btn sm gold" data-act="rate">${a == null ? 'Rate' : 'Edit ratings'}</button>`)
+          ? (isViewer() ? '' : `<button class="btn sm gold" data-act="rate">${a == null ? 'Rate' : 'Edit ratings'}</button>`) + mineToggles(m, { seenOnly: true })
           : (isViewer() ? '' : '<button class="btn sm gold" data-act="watch">' + ic('popcorn') + ' Watch</button>') + mineToggles(m)}
         <button class="btn sm ghost" data-act="edit">${editable ? 'Edit' : 'Details'}</button>
       </div>
@@ -888,7 +913,33 @@ $$('[data-lvtoggle]').forEach(t => t.addEventListener('click', e => {
   local.listView = b.dataset.lv; saveLocal(); syncViewToggles(); renderView();
 }));
 function syncViewToggles() { $$('[data-lvtoggle] [data-lv]').forEach(b => b.classList.toggle('active', b.dataset.lv === local.listView)); }
+function seenRow(m) {
+  const mine = m.added_by === S.me.id || isAdmin();
+  const inList = S.items.some(x => x.status !== 'seen' && x.title.trim().toLowerCase() === m.title.trim().toLowerCase());
+  return `<div class="movie" data-id="${esc(m.id)}">
+    ${poster(m.poster_url, m.title, 'poster sm')}
+    <div class="movie-main">
+      <div class="movie-title"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}</div>
+      <div class="movie-sub"><span class="badge">${ic('eye')} Seen before · not on the list</span><span class="muted small">${ago(m.added_at)}</span></div>
+    </div>
+    <div class="movie-actions">
+      ${!isViewer() && !inList ? `<button class="btn sm ghost" data-act="recommend" title="Add it to the movie night list">${ic('plus')} Recommend</button>` : ''}
+      ${mine ? `<button class="btn sm ghost" data-act="unseen" title="Remove from the seen list">${ic('trash-2')}</button>` : ''}
+    </div>
+  </div>`;
+}
+function seenCard(m) {
+  const mine = m.added_by === S.me.id || isAdmin();
+  return `<div class="movie gcard" data-id="${esc(m.id)}">
+    <div class="gposter" style="--c:${esc(userColor(m.added_by))}">${m.poster_url ? img(m.poster_url, 'poster-img', m.title) : ''}<span class="poster-fallback">${esc(m.title)}</span>
+      <span class="gcol">${ic('eye')} seen</span>
+      <div class="gover">${!isViewer() ? `<button class="btn sm ghost" data-act="recommend">${ic('plus')} Recommend</button>` : ''}${mine ? `<button class="btn sm ghost" data-act="unseen">${ic('trash-2')}</button>` : ''}</div>
+    </div>
+    <div class="gtitle" title="${esc(m.title)}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}</div>
+  </div>`;
+}
 function movieRow(m, { mode = 'pool' } = {}) {
+  if (mode === 'seen' || m.status === 'seen') return seenRow(m);
   const editable = canEdit(m);
   const a = avgOf(m), n = Object.values(m.ratings || {}).filter(v => v > 0).length;
   const c = m.collection_id ? col(m.collection_id) : null;
@@ -900,6 +951,7 @@ function movieRow(m, { mode = 'pool' } = {}) {
         <div class="movie-title" title="${esc(m.title)}${m.year ? ` (${esc(m.year)})` : ''}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}</div>
         <div class="movie-sub">${ulink(m.recommended_by, true)}<span class="dot">·</span><span>${dateStr(m.watched_at)}</span>${c ? `<span class="badge series">${ic('library-big')} ${esc(c.name)}</span>` : ''}</div>
         ${chips ? `<div class="rating-chips">${chips}</div>` : ''}
+        <div class="mine-row">${mineToggles(m, { seenOnly: true })}</div>
       </div>
       <div class="score ${a == null ? 'none' : ''}">${a == null ? '—' : fmt(a)}<small>${n ? n + ' rating' + (n > 1 ? 's' : '') : 'not rated'}</small></div>
       <div class="movie-actions">
@@ -912,7 +964,7 @@ function movieRow(m, { mode = 'pool' } = {}) {
   return `<div class="movie" data-id="${esc(m.id)}">
     ${poster(m.poster_url, m.title, 'poster sm')}
     <div class="movie-main">
-      <div class="movie-title" title="${esc(m.title)}${m.year ? ` (${esc(m.year)})` : ''}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
+      <div class="movie-title" title="${esc(m.title)}${m.year ? ` (${esc(m.year)})` : ''}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}${queueBadge(m)}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
       <div class="movie-sub">${ulink(m.recommended_by, true)}${c ? `<span class="badge series">${ic('library-big')} ${esc(c.name)} · part ${colItems(c.id).indexOf(m) + 1}</span>` : ''}${m.series ? `<span class="badge series">${ic('film')} Series</span>` : ''}${peopleLine(m)}</div>
       ${m.note ? `<div class="movie-note">“${esc(m.note)}”</div>` : ''}
       <div class="mine-row">${mineToggles(m)}</div>
@@ -928,7 +980,10 @@ function renderList() {
   const match = m => !q || m.title.toLowerCase().includes(q) || uname(m.recommended_by).toLowerCase().includes(q);
   // collections
   const cols = S.collections.filter(c => !q || c.name.toLowerCase().includes(q) || colItems(c.id).some(match));
-  const tab = local.listTab === 'collections' ? 'collections' : 'movies';
+  const tab = ['collections', 'queue'].includes(local.listTab) ? local.listTab : 'movies';
+  $('#queueSection').classList.toggle('hidden', tab !== 'queue');
+  $('#tabQueue').textContent = queuedAll().length;
+  if (tab === 'queue') renderQueue();
   $$('#listTabs [data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   $('#tabCols').textContent = S.collections.length;
   $('#colSection').classList.toggle('hidden', tab !== 'collections');
@@ -973,6 +1028,71 @@ function renderList() {
   else renderMovies(el, items, 'pool');
 }
 $('#listSearch').addEventListener('input', renderList);
+
+/* ---------- wheel cap & queue ---------- */
+function queueRow(e, i, onWheel) {
+  const m = e.item, admin = isAdmin(), cap = wheelCap(), total = queueEntries().length;
+  const p = m.poster_url || e.col?.poster_url;
+  const title = e.kind === 'col' ? `${ic('library-big')} ${esc(e.col.name)} <span class="muted small">· next: ${esc(m.title)}</span>` : esc(m.title) + (m.year ? ` <span class="muted small">${esc(m.year)}</span>` : '');
+  const who = e.kind === 'col' ? e.col.recommended_by : m.recommended_by;
+  return `<div class="q-row${onWheel ? ' on' : ''}" data-qid="${esc(e.id)}">
+    <span class="q-n">${i + 1}</span>
+    ${poster(p, e.label, 'poster xs')}
+    <div class="q-main"><div class="q-title">${title}</div><div class="muted small">${ulink(who)}</div></div>
+    ${admin ? `<div class="q-ctrl">
+      <button class="icon-sq" data-q="up" ${i === 0 ? 'disabled' : ''} title="Move up">${ic('chevron-up')}</button>
+      <button class="icon-sq" data-q="down" ${i === total - 1 ? 'disabled' : ''} title="Move down">${ic('chevron-down')}</button>
+      ${onWheel
+        ? (cap ? `<button class="btn sm ghost" data-q="toqueue" title="Take it off the wheel — the first movie in the queue takes its place">${ic('hourglass')} To queue</button>` : '')
+        : `<button class="btn sm gold" data-q="towheel" title="Put it on the wheel — the last movie on the wheel goes back to the front of the queue">${ic('ferris-wheel')} On wheel</button>
+           <button class="icon-sq" data-q="top" title="Move to the front of the queue">${ic('arrow-up-to-line')}</button>`}
+    </div>` : ''}
+  </div>`;
+}
+function renderQueue() {
+  const all = queueEntries(), cap = wheelCap();
+  const onW = cap ? all.slice(0, cap) : all, inQ = cap ? all.slice(cap) : [];
+  const admin = isAdmin();
+  $('#queueSection').innerHTML = `
+    <div class="card cap-card">
+      <div class="cap-info">
+        <h3>${ic('ferris-wheel')} Wheel cap</h3>
+        <p class="muted small">Add as many movies as you like — only the first ${cap ? `<b>${cap}</b>` : '<b>all</b>'} go on the wheel. A collection counts as 1. Everything else waits in the queue and moves up when a movie gets watched.</p>
+      </div>
+      ${admin ? `<form class="cap-form" id="capForm">
+        <label class="toggle"><input type="checkbox" id="capOn" ${cap ? 'checked' : ''}><span></span> Limit the wheel</label>
+        <input type="number" id="capVal" min="1" max="500" value="${cap || 20}" ${cap ? '' : 'disabled'}>
+        <button class="btn sm gold">Save</button>
+      </form>` : `<div class="cap-big">${cap || '∞'}</div>`}
+    </div>
+    <h3 class="section-title">${ic('ferris-wheel')} On the wheel <span class="pill">${onW.length}${cap ? ' / ' + cap : ''}</span></h3>
+    <div class="q-list">${onW.length ? onW.map((e, i) => queueRow(e, i, true)).join('') : '<p class="muted small">Nothing yet.</p>'}</div>
+    ${cap ? `<h3 class="section-title">${ic('hourglass')} Waiting in the queue <span class="pill">${inQ.length}</span></h3>
+    <div class="q-list">${inQ.length ? inQ.map((e, i) => queueRow(e, i + onW.length, false)).join('') : `<p class="muted small">The queue is empty — everything fits on the wheel.</p>`}</div>` : ''}
+    ${admin ? '' : '<p class="muted small q-note">Only admins can change the order or the cap.</p>'}`;
+}
+$('#queueSection').addEventListener('change', e => { if (e.target.id === 'capOn') $('#capVal').disabled = !e.target.checked; });
+$('#queueSection').addEventListener('submit', async e => {
+  if (e.target.id !== 'capForm') return;
+  e.preventDefault();
+  const cap = $('#capOn').checked ? Math.max(1, Math.min(500, +$('#capVal').value || 20)) : 0;
+  try { await act('settings.wheel', { wheel_cap: cap }); toast(cap ? `The wheel now holds ${cap}` : 'No cap — everything is on the wheel'); } catch (err) {}
+});
+$('#queueSection').addEventListener('click', async e => {
+  const b = e.target.closest('[data-q]'); if (!b) return;
+  const row = b.closest('[data-qid]'); const list = queueEntries(); const i = list.findIndex(x => x.id === row.dataset.qid);
+  if (i < 0) return;
+  const cap = wheelCap(); const [ent] = list.splice(i, 1);
+  let label = 'rearranged the queue';
+  const q = b.dataset.q;
+  if (q === 'up') list.splice(Math.max(0, i - 1), 0, ent);
+  else if (q === 'down') list.splice(Math.min(list.length, i + 1), 0, ent);
+  else if (q === 'top') { list.splice(cap, 0, ent); label = `moved “${ent.label}” to the front of the queue`; }
+  else if (q === 'towheel') { list.splice(cap - 1, 0, ent); label = `put “${ent.label}” on the wheel`; }
+  else if (q === 'toqueue') { list.splice(cap, 0, ent); label = `took “${ent.label}” off the wheel`; }
+  try { await act('queue.set', { order: list.map(x => ({ t: x.t, id: x.rid })), label }); } catch (err) {}
+});
+$('#queueLine').addEventListener('click', () => { local.listTab = 'queue'; saveLocal(); });
 $('#listTabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (!b) return; local.listTab = b.dataset.tab; saveLocal(); renderList(); });
 function renderHistory() {
   const q = $('#histSearch').value.trim().toLowerCase();
@@ -1022,6 +1142,8 @@ document.addEventListener('click', async e => {
     if (a.dataset.act === 'watch') openWatch(id, 'watch');
     else if (a.dataset.act === 'rate') openWatch(id, 'rate');
     else if (a.dataset.act === 'edit') openAdd(id);
+    else if (a.dataset.act === 'unseen') { act('seen.remove', { id }).then(() => toast(`Removed “${m.title}” from the seen list`)).catch(() => {}); }
+    else if (a.dataset.act === 'recommend') { openAdd(); $('#aTitle').value = m.title; $('#aYear').value = m.year || ''; $('#aPoster').value = m.poster_url || ''; $('#aSeen').checked = true; aPrev(); }
     else if (a.dataset.act === 'unwatch') { act('item.unwatch', { id }).then(() => toast(`“${m.title}” is back on the wheel`)).catch(() => {}); }
     return;
   }
@@ -1253,6 +1375,7 @@ $('#nuForm').addEventListener('submit', async e => {
 /* ---------- profile ---------- */
 function renderProfile() {
   const u = user(profileId);
+  if (profileId !== lastProfileId) { profileTab = 'wheel'; lastProfileId = profileId; }
   const el = $('#profile');
   if (!u) { el.innerHTML = `<div class="empty"><b>Not found</b>This person isn't in the crew anymore.</div>`; return; }
   const st = statsFor(u.id);
@@ -1263,8 +1386,10 @@ function renderProfile() {
   const onWheel = pool().filter(m => m.recommended_by === u.id);
   const cols = S.collections.filter(c => c.recommended_by === u.id);
   const watchedPicks = watched().filter(m => m.recommended_by === u.id);
-  const seenBefore = S.items.filter(m => seenIds(m).includes(u.id)).sort((a, b) => (a.status === b.status ? a.title.localeCompare(b.title) : a.status === 'pool' ? -1 : 1));
+  const listTitles = new Set(S.items.filter(x => x.status !== 'seen').map(x => x.title.trim().toLowerCase()));
+  const seenBefore = S.items.filter(m => seenIds(m).includes(u.id) && !(m.status === 'seen' && listTitles.has(m.title.trim().toLowerCase()))).sort((a, b) => (a.status === b.status ? a.title.localeCompare(b.title) : a.status === 'pool' ? -1 : 1));
   const gridMode = local.listView === 'grid';
+  const ptab = ['wheel', 'seen', 'watched'].includes(profileTab) ? profileTab : 'wheel';
   const cards = (list, modeOf) => `<div class="movie-list${gridMode ? ' grid' : ''}">${list.map(m => (gridMode ? gridCard(m, { mode: modeOf(m) }) : movieRow(m, { mode: modeOf(m) }))).join('')}</div>`;
   const canEditProfile = isAdmin() || u.id === S.me.id;
   const critic = givenAvg == null ? '' : givenAvg >= 8 ? 'Generous critic' : givenAvg >= 6.5 ? 'Fair critic' : 'Tough critic';
@@ -1286,7 +1411,7 @@ function renderProfile() {
       <div class="stat"><b>${st.avg == null ? '—' : fmt(st.avg)}</b><span>avg rating of their picks</span></div>
       <div class="stat"><b>${fmt(st.total)}</b><span>total points</span></div>
       <div class="stat"><b>${watchedPicks.length}</b><span>picks watched</span></div>
-      <div class="stat"><b>${onWheel.length + cols.length}</b><span>on the wheel now</span></div>
+      <div class="stat"><b>${onWheel.length + cols.length}</b><span>still to watch</span></div>
       <div class="stat"><b>${givenAvg == null ? '—' : fmt(givenAvg)}</b><span>avg score they give${critic ? ` · ${critic}` : ''}</span></div>
     </div>
     <div class="profile-grid">
@@ -1299,12 +1424,21 @@ function renderProfile() {
         ${trophies.length ? `<div class="hof">${trophies.map(t => `<div class="hof-row"><div class="hic">${CUPS[t.type]}</div><div><div class="t">${KIND[t.type]}</div><div class="s">${esc(t.range.label)}</div></div><div class="v">${fmt(t.w.avg)}</div></div>`).join('')}</div>` : '<p class="muted small">No trophies yet — recommend something great!</p>'}
       </div>
     </div>
-    <h3 class="section-title">On the wheel</h3>
-    <div class="movie-list">${onWheel.length || cols.length ? onWheel.map(m => movieRow(m)).join('') + cols.map(c => `<div class="movie"><div class="poster sm">${c.poster_url ? img(c.poster_url, 'poster-img') : ''}<span class="poster-fallback">${ic('library-big')}</span></div><div class="movie-main"><div class="movie-title">${ic('library-big')} ${esc(c.name)}</div><div class="movie-sub muted">${colItems(c.id).filter(m => m.status === 'watched').length} of ${colItems(c.id).length} watched</div></div><div class="movie-actions"><a class="btn sm ghost" href="#list">View</a></div></div>`).join('') : '<p class="muted small">Nothing right now.</p>'}</div>
-    <h3 class="section-title">Seen before <span class="pill">${seenBefore.length}</span></h3>
-    ${seenBefore.length ? cards(seenBefore, m => (m.status === 'watched' ? 'history' : 'pool')) : `<p class="muted small">${u.id === S.me.id ? 'Tap “I’ve seen it before” on any movie in the List to show it here.' : 'Nothing marked yet.'}</p>`}
-    <h3 class="section-title">Watched picks</h3>
-    <div class="movie-list">${watchedPicks.length ? watchedPicks.map(m => movieRow(m, { mode: 'history' })).join('') : '<p class="muted small">None yet.</p>'}</div>`;
+    <div class="segmented list-tabs profile-tabs" id="profileTabs">
+      <button data-ptab="wheel" class="${ptab === 'wheel' ? 'active' : ''}">${ic('ferris-wheel')} On the wheel <span class="pill">${onWheel.length + cols.length}</span></button>
+      <button data-ptab="seen" class="${ptab === 'seen' ? 'active' : ''}">${ic('eye')} Seen before <span class="pill">${seenBefore.length}</span></button>
+      <button data-ptab="watched" class="${ptab === 'watched' ? 'active' : ''}">${ic('popcorn')} Watched picks <span class="pill">${watchedPicks.length}</span></button>
+    </div>
+    <div class="ptab-body">${ptab === 'wheel' ? `
+    <div class="movie-list">${onWheel.length || cols.length ? onWheel.map(m => movieRow(m)).join('') + cols.map(c => `<div class="movie"><div class="poster sm">${c.poster_url ? img(c.poster_url, 'poster-img') : ''}<span class="poster-fallback">${ic('library-big')}</span></div><div class="movie-main"><div class="movie-title">${ic('library-big')} ${esc(c.name)}</div><div class="movie-sub muted">${colItems(c.id).filter(m => m.status === 'watched').length} of ${colItems(c.id).length} watched</div></div><div class="movie-actions"><a class="btn sm ghost" href="#list">View</a></div></div>`).join('') : '<p class="muted small">Nothing right now.</p>'}</div>` : ptab === 'seen' ? `
+    ${u.id === S.me.id ? `<form class="seen-add" id="seenAdd">
+      <input id="saTitle" placeholder="Seen a movie that isn't on the list? Add it here…" autocomplete="off" required>
+      <input id="saYear" placeholder="Year" inputmode="numeric" maxlength="6">
+      <input id="saPoster" placeholder="Poster link (optional)" autocomplete="off">
+      <button class="btn gold">${ic('plus')} Add</button>
+    </form>` : ''}
+    ${seenBefore.length ? cards(seenBefore, m => (m.status === 'watched' ? 'history' : m.status === 'seen' ? 'seen' : 'pool')) : `<p class="muted small">${u.id === S.me.id ? 'Mark “I’ve seen it before” on any movie, or add movies that aren’t on the list above.' : 'Nothing marked yet.'}</p>`}` : `
+    <div class="movie-list">${watchedPicks.length ? watchedPicks.map(m => movieRow(m, { mode: 'history' })).join('') : '<p class="muted small">None yet.</p>'}</div>`}</div>`;
   const ch = $('#profileChart');
   if (ch) {
     const list = watchedPicks.slice().reverse().filter(m => avgOf(m) != null);
@@ -1312,6 +1446,12 @@ function renderProfile() {
       { max: 10, title: i => list[i].title, label: (v, i) => `${fmt(v)} / 10 · ${dateStr(list[i].watched_at)}` });
   }
   $('#editProfileBtn')?.addEventListener('click', () => openProfileEdit(u.id));
+  $('#profileTabs')?.addEventListener('click', e => { const b = e.target.closest('[data-ptab]'); if (!b) return; profileTab = b.dataset.ptab; renderProfile(); });
+  $('#seenAdd')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const title = $('#saTitle').value.trim(); if (!title) return;
+    try { await act('seen.add', { title, year: $('#saYear').value, poster_url: $('#saPoster').value }); toast(`Added “${title}” to your seen list`); } catch (err) {}
+  });
   $('#blockBtn')?.addEventListener('click', async () => {
     if (!u.blocked && !await confirmBox(`Block ${u.display_name}?`, `They get signed out and can't log in until you allow it again. Their picks, ratings and trophies stay.`, 'Block login')) return;
     try { await act('user.setBlocked', { id: u.id, blocked: !u.blocked }); toast(u.blocked ? `${u.display_name} can log in again` : `${u.display_name} is blocked from logging in`); } catch (e) {}
@@ -1438,9 +1578,12 @@ function renderWheelSide() {
   const valid = new Set([...pool().map(m => m.id), ...S.collections.map(c => 'c:' + c.id)]);
   skipped.forEach(id => { if (!valid.has(id)) skipped.delete(id); });
   fillUserSelect($('#qaBy'), $('#qaBy').options.length ? $('#qaBy').value : S.me.id, { none: true });
-  $('#entryCount').textContent = wheelEntries().length;
+  $('#entryCount').textContent = pool().length;
+  const onW = onWheelAll().length, inQ = queuedAll().length, cap = wheelCap();
+  $('#queueLine').innerHTML = `${ic('ferris-wheel')} <b>${onW}</b>${cap ? ` of ${cap}` : ''} on the wheel${inQ ? ` · <b>${inQ}</b> waiting in the queue` : ''} <span class="ql-go">${ic('list-ordered')} Queue</span>`;
   if (document.activeElement !== entriesEl && !entriesDirty) entriesEl.value = entriesText();
-  const colsOn = S.collections.filter(c => c.on_wheel && nextOf(c.id));
+  const wheelIds = new Set(onWheelAll().map(e => e.id));
+  const colsOn = S.collections.filter(c => c.on_wheel && nextOf(c.id) && wheelIds.has('c:' + c.id));
   $('#colChips').innerHTML = colsOn.length ? `<div class="muted small">Also on the wheel:</div>` + colsOn.map(c => `<a href="#list" class="chip col-chip${skipped.has('c:' + c.id) ? ' off' : ''}">${ic('library-big')} ${esc(c.name)} · next: ${esc(nextOf(c.id).title)}</a>`).join('') : '';
   const sk = [...pool().filter(m => skipped.has(m.id)).map(m => esc(m.title)), ...S.collections.filter(c => skipped.has('c:' + c.id)).map(c => ic('library-big') + ' ' + esc(c.name))];
   $('#skippedBox').classList.toggle('hidden', !sk.length);

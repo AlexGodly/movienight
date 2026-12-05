@@ -56,8 +56,9 @@ function noteFail(key) { const f = failures.get(key) || { count: 0, at: 0 }; f.c
 /* ---------- generic row writes with undo info ---------- */
 const TABLES = {
   users: { name: 'mn_users', cols: ['id', 'username', 'display_name', 'avatar_url', 'color', 'bio', 'role', 'password_hash', 'blocked', 'sort_order', 'created_at'] },
-  items: { name: 'mn_items', cols: ['id', 'title', 'year', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'series', 'status', 'collection_id', 'position', 'sort_order', 'ratings', 'invites', 'seen_by', 'added_by', 'added_at', 'watched_at'] },
-  collections: { name: 'mn_collections', cols: ['id', 'name', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'on_wheel', 'sort_order', 'added_by', 'added_at'] },
+  items: { name: 'mn_items', cols: ['id', 'title', 'year', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'series', 'status', 'collection_id', 'position', 'sort_order', 'queue_pos', 'ratings', 'invites', 'seen_by', 'added_by', 'added_at', 'watched_at'] },
+  settings: { name: 'mn_settings', cols: ['id', 'value'] },
+  collections: { name: 'mn_collections', cols: ['id', 'name', 'poster_url', 'note', 'recommended_by', 'rec_seen', 'notify', 'on_wheel', 'sort_order', 'queue_pos', 'added_by', 'added_at'] },
 };
 const stripSecret = (t, row) => { if (!row || t !== 'users') return row; const { password_hash, ...rest } = row; return rest; };
 
@@ -75,7 +76,7 @@ async function rawWrite(c, t, id, row) {
   const T = TABLES[t];
   if (row == null) { await c.query(`DELETE FROM ${T.name} WHERE id = $1`, [id]); return; }
   const keys = Object.keys(row).filter(k => T.cols.includes(k));
-  const vals = keys.map(k => (k === 'ratings' || k === 'invites' || k === 'seen_by' ? (row[k] || {}) : row[k]));
+  const vals = keys.map(k => (k === 'ratings' || k === 'invites' || k === 'seen_by' || k === 'value' ? (row[k] || {}) : row[k]));
   const updates = keys.filter(k => k !== 'id').map(k => `${k} = EXCLUDED.${k}`);
   await c.query(
     `INSERT INTO ${T.name} (${keys.join(',')}) VALUES (${keys.map((_, i) => '$' + (i + 1)).join(',')})
@@ -121,12 +122,13 @@ const publicUser = u => u && ({ id: u.id, username: u.username, display_name: u.
 /* ---------- state ---------- */
 async function version() { const { rows } = await pool.query(`SELECT v FROM mn_meta WHERE k='version'`); return Number(rows[0]?.v || 0); }
 async function fullState(me) {
-  const [v, users, items, cols, log] = await Promise.all([
+  const [v, users, items, cols, log, settings] = await Promise.all([
     version(),
     pool.query('SELECT * FROM mn_users ORDER BY sort_order, created_at'),
     pool.query('SELECT * FROM mn_items ORDER BY sort_order, added_at'),
     pool.query('SELECT * FROM mn_collections ORDER BY sort_order, added_at'),
     pool.query('SELECT id, at, user_id, kind, summary, reverted, reverted_by, reverted_at, jsonb_array_length(changes) > 0 AS undoable FROM mn_log ORDER BY id DESC LIMIT 400'),
+    pool.query('SELECT id, value FROM mn_settings'),
   ]);
   return {
     version: v,
@@ -134,6 +136,7 @@ async function fullState(me) {
     items: items.rows.map(normalizeRow),
     collections: cols.rows.map(normalizeRow),
     log: log.rows.map(r => ({ ...normalizeRow(r), id: Number(r.id) })),
+    settings: Object.fromEntries(settings.rows.map(r => [r.id, r.value])),
   };
 }
 
@@ -143,6 +146,10 @@ const ROLES = ['member', 'viewer', 'admin'];
 const normRole = r => (ROLES.includes(r) ? r : 'member');
 const needAdmin = u => { if (!isAdmin(u)) fail(403, 'Only admins can do that'); };
 async function maxOrder(c, table, where = '') { const { rows } = await c.query(`SELECT COALESCE(MAX(sort_order),0) m FROM ${table} ${where}`); return Number(rows[0].m); }
+async function nextQueue(c) {
+  const { rows } = await c.query('SELECT GREATEST((SELECT COALESCE(MAX(queue_pos),0) FROM mn_items), (SELECT COALESCE(MAX(queue_pos),0) FROM mn_collections)) + 1 AS n');
+  return Number(rows[0].n);
+}
 async function userName(c, id) { if (!id) return 'nobody'; const { rows } = await c.query('SELECT display_name FROM mn_users WHERE id=$1', [id]); return rows[0]?.display_name || 'someone'; }
 async function canEditItem(c, u, item) { if (isAdmin(u)) return; if (item.added_by === u.id || item.recommended_by === u.id) return; fail(403, 'Only admins can change movies other people added'); }
 function itemFields(p) {
@@ -173,16 +180,17 @@ const ACTIONS = {
       const { rows } = await t.c.query('SELECT COALESCE(MAX(position),0)+1 n FROM mn_items WHERE collection_id=$1', [f.collection_id]);
       f.position = rows[0].n;
     }
-    await t.set('items', id, { ...f, status: 'pool', sort_order: order + 1, ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
+    await t.set('items', id, { ...f, status: 'pool', sort_order: order + 1, queue_pos: f.collection_id ? null : await nextQueue(t.c), ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
     return { summary: `added “${f.title}”${f.recommended_by !== u.id ? ` (recommended by ${await userName(t.c, f.recommended_by)})` : ''}`, id };
   },
   async 'items.bulkAdd'(t, u, p) {
     const lines = (p.lines || []).slice(0, 500);
     let order = await maxOrder(t.c, 'mn_items');
+    let q = await nextQueue(t.c);
     const now = new Date().toISOString();
     for (const l of lines) {
       const f = itemFields({ recommended_by: u.id, rec_seen: p.rec_seen, notify: p.notify ?? true, ...l });
-      await t.set('items', uid(), { ...f, status: 'pool', sort_order: ++order, ratings: {}, added_by: u.id, added_at: now });
+      await t.set('items', uid(), { ...f, status: 'pool', sort_order: ++order, queue_pos: q++, ratings: {}, added_by: u.id, added_at: now });
     }
     return { summary: `added ${lines.length} movie${lines.length === 1 ? '' : 's'} from a list` };
   },
@@ -224,7 +232,7 @@ const ACTIONS = {
         if (changed || cur.sort_order !== i) await t.set('items', e.id, patch);
       } else {
         added++;
-        await t.set('items', uid(), { recommended_by: u.id, ...patch, status: 'pool', rec_seen: false, notify: true, series: false, ratings: {}, added_by: u.id, added_at: now });
+        await t.set('items', uid(), { recommended_by: u.id, ...patch, status: 'pool', queue_pos: await nextQueue(t.c), rec_seen: false, notify: true, series: false, ratings: {}, added_by: u.id, added_at: now });
       }
     }
     for (const [id, cur] of current) {
@@ -249,7 +257,7 @@ const ACTIONS = {
     const next = clean(p.next_title, 200);
     if (next) {
       const order = await maxOrder(t.c, 'mn_items');
-      await t.set('items', uid(), { title: next, recommended_by: item.recommended_by, rec_seen: item.rec_seen, notify: item.notify, series: true, status: 'pool', sort_order: order + 1, ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
+      await t.set('items', uid(), { title: next, recommended_by: item.recommended_by, rec_seen: item.rec_seen, notify: item.notify, series: true, status: 'pool', sort_order: order + 1, queue_pos: await nextQueue(t.c), ratings: {}, added_by: u.id, added_at: new Date().toISOString() });
       extra = ` and put “${next}” on the wheel`;
     }
     return { summary: `watched “${item.title}”${extra}` };
@@ -275,7 +283,41 @@ const ACTIONS = {
     const patch = { seen_by };
     if (item.recommended_by === u.id) patch.rec_seen = !!p.seen;
     await t.set('items', item.id, patch);
+    if (!p.seen) {
+      const { rows } = await t.c.query(`SELECT id FROM mn_items WHERE status='seen' AND added_by=$1 AND lower(title)=lower($2)`, [u.id, item.title]);
+      for (const r of rows) await t.set('items', r.id, null);
+    }
     return { summary: p.seen ? `has already seen “${item.title}”` : `hasn’t seen “${item.title}”` };
+  },
+  async 'seen.add'(t, u, p) {
+    const title = clean(p.title, 200); if (!title) fail(400, 'Type the movie title');
+    const { rows } = await t.c.query(`SELECT 1 FROM mn_items WHERE status='seen' AND added_by=$1 AND lower(title)=lower($2)`, [u.id, title]);
+    if (rows.length) fail(409, `“${title}” is already in your seen list`);
+    await t.set('items', uid(), { title, year: clean(p.year, 10), poster_url: cleanUrl(p.poster_url), status: 'seen', recommended_by: null, seen_by: { [u.id]: true }, ratings: {}, invites: {}, rec_seen: false, notify: false, series: false, sort_order: 0, added_by: u.id, added_at: new Date().toISOString() });
+    return { summary: `has seen “${title}” before` };
+  },
+  async 'seen.remove'(t, u, p) {
+    const item = await getRow(t.c, 'items', p.id); if (!item || item.status !== 'seen') return { summary: '' };
+    if (item.added_by !== u.id && !isAdmin(u)) fail(403, 'You can only change your own seen list');
+    await t.set('items', item.id, null);
+    return { summary: `removed “${item.title}” from their seen list` };
+  },
+  async 'queue.set'(t, u, p) {
+    needAdmin(u);
+    let i = 0;
+    for (const e of (p.order || []).slice(0, 2000)) {
+      const tbl = e.t === 'collections' ? 'collections' : 'items';
+      const cur = await getRow(t.c, tbl, String(e.id)); if (!cur) continue;
+      i++;
+      if (cur.queue_pos !== i) await t.set(tbl, cur.id, { queue_pos: i });
+    }
+    return { summary: p.label || 'rearranged the queue' };
+  },
+  async 'settings.wheel'(t, u, p) {
+    needAdmin(u);
+    const cap = Math.max(0, Math.min(500, Number(p.wheel_cap) | 0));
+    await t.set('settings', 'wheel', { value: { wheel_cap: cap } });
+    return { summary: cap ? `set the wheel cap to ${cap}` : 'removed the wheel cap' };
   },
   async 'item.unwatch'(t, u, p) {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
@@ -288,7 +330,7 @@ const ACTIONS = {
     const name = clean(p.name, 120); if (!name) fail(400, 'A collection needs a name');
     const id = existing ? existing.id : uid();
     const f = { name, poster_url: cleanUrl(p.poster_url), note: clean(p.note, 1000), recommended_by: clean(p.recommended_by, 40) || u.id, rec_seen: !!p.rec_seen, notify: p.notify !== false, on_wheel: p.on_wheel !== false };
-    if (!existing) Object.assign(f, { sort_order: (await maxOrder(t.c, 'mn_collections')) + 1, added_by: u.id, added_at: new Date().toISOString() });
+    if (!existing) Object.assign(f, { sort_order: (await maxOrder(t.c, 'mn_collections')) + 1, queue_pos: await nextQueue(t.c), added_by: u.id, added_at: new Date().toISOString() });
     await t.set('collections', id, f);
     // movies in order: [{id?, title}]
     if (Array.isArray(p.movies)) {
@@ -315,7 +357,7 @@ const ACTIONS = {
       for (const [mid, m] of cur) {
         if (keep.has(mid)) continue;
         // taken out of the collection: goes back to the normal list (never silently deleted)
-        await t.set('items', mid, { collection_id: null, position: null, sort_order: ++order });
+        await t.set('items', mid, { collection_id: null, position: null, sort_order: ++order, queue_pos: m.queue_pos ?? await nextQueue(t.c) });
       }
     }
     return { summary: `${existing ? 'edited' : 'created'} the collection “${name}”`, id };
@@ -557,7 +599,7 @@ async function route(req) {
   if (path === '/act' && req.method === 'POST') {
     const fn = ACTIONS[body.op];
     if (!fn) fail(400, 'Unknown action');
-    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && body.op !== 'item.invite' && body.op !== 'item.seen') fail(403, 'You have view-only access — ask an admin if you want to make changes');
+    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'seen.add', 'seen.remove'].includes(body.op)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});
