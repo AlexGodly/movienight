@@ -8,7 +8,7 @@ const LOCAL_KEY = 'mn.local';
 const LEGACY_KEY = 'movienight.v1';
 const COLORS = ['#f2c46d','#ff7a8a','#7cc7ff','#a98bff','#5fd49a','#ff9f5a','#f78fe0','#6ee7e0','#d4e157','#ffb3a7','#9fb4ff','#c7a17a'];
 const WHEEL_COLORS = ['#f2c46d','#e0675f','#3f7fd9','#8a5cf6','#2fb67c','#e88a3a','#d65db1','#2bb3ad','#b8c23a','#c9506b','#5a6ee0','#b68654'];
-const VIEWS = ['wheel', 'list', 'history', 'board', 'trophies', 'crew', 'log', 'profile'];
+const VIEWS = ['wheel', 'list', 'history', 'board', 'trophies', 'crew', 'log', 'profile', 'collection'];
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -25,9 +25,9 @@ let skipped = new Set();
 let currentPick = null;
 let spinning = false;
 let rotation = 0;
-let boardSort = 'avg', boardPeriod = 'week', periodOffset = 0;
+let boardSort = 'taste', boardPeriod = 'week', periodOffset = 0;
 let charts = {};
-let view = 'wheel', profileId = null, profileTab = 'wheel', lastProfileId = null;
+let view = 'wheel', profileId = null, collectionId = null, colPageTab = 'all', profileTab = 'wheel', lastProfileId = null;
 
 function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function lsSet(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
@@ -121,7 +121,7 @@ $('#loginForm').addEventListener('submit', async e => {
     const body = { username: $('#loginUser').value };
     if (!$('#pwWrap').classList.contains('hidden')) body.password = $('#loginPass').value;
     const d = await api('/login', body);
-    if (d.needs_password) { $('#pwWrap').classList.remove('hidden'); $('#loginPass').focus(); return; }
+    if (d.needs_password) { $('#pwHint').textContent = d.admin ? "You're an admin, so you need your password too." : 'This profile is protected with a password.'; $('#pwWrap').classList.remove('hidden'); $('#loginPass').focus(); return; }
     token = d.token; lsSet(TOKEN_KEY, token);
     applyState(await api('/state'));
     enterApp();
@@ -375,7 +375,9 @@ function route() {
   const [v, arg] = h.split('/');
   view = VIEWS.includes(v) ? v : 'wheel';
   profileId = view === 'profile' ? (arg || S.me?.id) : null;
-  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.view === view || (view === 'profile' && a.dataset.view === 'crew')));
+  if (view === 'collection' && arg !== collectionId) colPageTab = 'all';
+  collectionId = view === 'collection' ? arg : null;
+  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.view === view || (view === 'profile' && a.dataset.view === 'crew') || (view === 'collection' && a.dataset.view === 'list')));
   $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
   $('#meDrop').classList.remove('open');
   renderView();
@@ -594,7 +596,7 @@ function showResult(e) {
   $('#rTitle').textContent = m.title;
   if (c) {
     const list = colItems(c.id), pos = list.findIndex(x => x.id === m.id) + 1;
-    $('#rSub').innerHTML = `${ic('library-big')} ${esc(c.name)} · part ${pos} of ${list.length}`;
+    $('#rSub').innerHTML = `<a class="r-col" href="#collection/${esc(c.id)}" data-close>${ic('library-big')} ${esc(c.name)}</a> · part ${pos} of ${list.length}`;
   } else $('#rSub').innerHTML = m.year ? esc(m.year) : '';
   const posterUrl = m.poster_url || c?.poster_url;
   $('#rPoster').innerHTML = posterUrl ? img(posterUrl, 'poster-img', m.title) : '';
@@ -965,7 +967,7 @@ function movieRow(m, { mode = 'pool' } = {}) {
     ${poster(m.poster_url, m.title, 'poster sm')}
     <div class="movie-main">
       <div class="movie-title" title="${esc(m.title)}${m.year ? ` (${esc(m.year)})` : ''}"><span class="t">${esc(m.title)}</span>${m.year ? `<span class="yr">${esc(m.year)}</span>` : ''}${queueBadge(m)}${skipped.has(m.id) ? ' <span class="badge">skipped this round</span>' : ''}</div>
-      <div class="movie-sub">${ulink(m.recommended_by, true)}${c ? `<span class="badge series">${ic('library-big')} ${esc(c.name)} · part ${colItems(c.id).indexOf(m) + 1}</span>` : ''}${m.series ? `<span class="badge series">${ic('film')} Series</span>` : ''}${peopleLine(m)}</div>
+      <div class="movie-sub">${ulink(m.recommended_by, true)}${c ? `<a class="badge series" href="#collection/${esc(c.id)}">${ic('library-big')} ${esc(c.name)} · part ${colItems(c.id).indexOf(m) + 1}</a>` : ''}${m.series ? `<span class="badge series">${ic('film')} Series</span>` : ''}${peopleLine(m)}</div>
       ${m.note ? `<div class="movie-note">“${esc(m.note)}”</div>` : ''}
       <div class="mine-row">${mineToggles(m)}</div>
     </div>
@@ -973,6 +975,39 @@ function movieRow(m, { mode = 'pool' } = {}) {
       ${isViewer() ? '' : '<button class="btn sm" data-act="watch">' + ic('popcorn') + ' Watch</button>'}
       <button class="btn sm ghost" data-act="edit">${editable ? 'Edit' : 'Details'}</button>
     </div>
+  </div>`;
+}
+function colStatus(c) {
+  if (!colItems(c.id).length) return { cls: 'off', html: 'Empty' };
+  if (!nextOf(c.id)) return { cls: 'done', html: `${ic('check')} All watched` };
+  if (!c.on_wheel) return { cls: 'off', html: 'Off the wheel' };
+  const i = queueIndex('c:' + c.id), cap = wheelCap();
+  return !cap || i < cap ? { cls: 'on', html: `${ic('ferris-wheel')} On the wheel` } : { cls: 'queued', html: `${ic('hourglass')} Queue #${i - cap + 1}` };
+}
+function colCardHtml(c) {
+  const list = colItems(c.id), done = list.filter(m => m.status === 'watched').length, next = nextOf(c.id);
+  const st = colStatus(c), pct = list.length ? (done / list.length) * 100 : 0;
+  const purl = c.poster_url || list.find(m => m.poster_url)?.poster_url;
+  if (local.listView === 'grid') return `<a class="col-tile" href="#collection/${esc(c.id)}" style="--c:${esc(userColor(c.recommended_by))}">
+    <div class="gposter">${purl ? img(purl, 'poster-img', c.name) : ''}<span class="poster-fallback">${esc(c.name)}</span>
+      <span class="gcol">${ic('library-big')} ${done}/${list.length}</span>
+      <span class="ct-status ${st.cls}">${st.html}</span>
+      <div class="ct-bar"><i style="width:${pct}%"></i></div>
+    </div>
+    <div class="gtitle"><span class="t">${esc(c.name)}</span></div>
+    <div class="gsub"><span class="ulink">${avatar(c.recommended_by)}<span>${esc(uname(c.recommended_by))}</span></span></div>
+    ${next ? `<div class="ct-next muted small">${ic('play')} ${esc(next.title)}</div>` : ''}
+  </a>`;
+  return `<div class="col-row" data-col="${esc(c.id)}">
+    <a class="col-row-link" href="#collection/${esc(c.id)}">
+      ${poster(purl, c.name, 'poster sm')}
+      <div class="col-info">
+        <div class="col-name">${ic('library-big')} ${esc(c.name)} <span class="ct-status inline ${st.cls}">${st.html}</span></div>
+        <div class="muted small">${esc(uname(c.recommended_by))} · ${done} of ${list.length} watched${next ? ` · next: <b>${esc(next.title)}</b>` : ''}</div>
+        <div class="progress"><i style="width:${pct}%"></i></div>
+      </div>
+    </a>
+    ${canEdit(c) ? `<label class="toggle sm" title="Put this collection on the wheel"><input type="checkbox" data-colwheel ${c.on_wheel ? 'checked' : ''}><span></span> On wheel</label>` : ''}
   </div>`;
 }
 function renderList() {
@@ -991,30 +1026,7 @@ function renderList() {
   $('#colSection').innerHTML = !S.collections.length
     ? `<div class="empty"><b>No collections yet</b>Group a series in order — the wheel always plays the next one.${isViewer() ? '' : `<div class="row-actions center"><button class="btn gold" data-open="collection">${ic('library-big')} New collection</button></div>`}</div>`
     : !cols.length ? `<div class="empty"><b>No matches</b>Try another search.</div>`
-    : `<div class="col-grid">${cols.map(c => {
-    const list = colItems(c.id), done = list.filter(m => m.status === 'watched').length, next = nextOf(c.id);
-    return `<div class="col-card" data-col="${esc(c.id)}">
-      <div class="col-top">
-        ${poster(c.poster_url || list[0]?.poster_url, c.name, 'poster md')}
-        <div class="col-info">
-          <div class="col-name">${ic('library-big')} ${esc(c.name)}</div>
-          <div class="movie-sub">${ulink(c.recommended_by, true)}</div>
-          <div class="progress"><i style="width:${list.length ? (done / list.length) * 100 : 0}%"></i></div>
-          <div class="muted small">${done} of ${list.length} watched${next ? ` · next: <b>${esc(next.title)}</b>` : list.length ? ' · all done' : ''}</div>
-          <div class="col-actions">
-            <label class="toggle sm"><input type="checkbox" data-colwheel ${c.on_wheel ? 'checked' : ''} ${canEdit(c) ? '' : 'disabled'}><span></span> On wheel</label>
-            <button class="btn sm ghost" data-coledit>${canEdit(c) ? 'Edit' : 'Details'}</button>
-          </div>
-        </div>
-      </div>
-      <ol class="col-movies">${list.map((m, i) => {
-        const st = m.status === 'watched' ? 'done' : m === next ? 'next' : 'todo';
-        const a = avgOf(m);
-        return `<li class="cm ${st}" data-id="${esc(m.id)}"><span class="cm-n">${i + 1}</span><span class="cm-t">${esc(m.title)}</span>
-          <span class="cm-s">${st === 'done' ? `${ic('check')} ${a != null ? fmt(a) : 'watched'}` : st === 'next' ? ic('play') + ' Next up' : 'Upcoming'}</span></li>`;
-      }).join('')}</ol>
-    </div>`;
-  }).join('')}</div>`;
+    : `<div class="${local.listView === 'grid' ? 'col-tiles' : 'col-rows'}">${cols.map(c => colCardHtml(c)).join('')}</div>`;
   const colOrder = id => S.collections.findIndex(c => c.id === id);
   const all = [...pool(), ...S.items.filter(m => m.status === 'pool' && m.collection_id && col(m.collection_id))
     .sort((a, b) => colOrder(a.collection_id) - colOrder(b.collection_id) || (a.position ?? 0) - (b.position ?? 0))];
@@ -1029,49 +1041,195 @@ function renderList() {
 }
 $('#listSearch').addEventListener('input', renderList);
 
+/* ---------- collection page ---------- */
+async function saveColMovies(c, movies, label) {
+  await act('collection.save', { id: c.id, name: c.name, poster_url: c.poster_url, note: c.note, recommended_by: c.recommended_by, on_wheel: c.on_wheel, rec_seen: c.rec_seen, notify: c.notify, movies });
+  if (label) toast(label);
+}
+function renderCollectionPage() {
+  const c = col(collectionId), el = $('#colPage');
+  if (!c) { el.innerHTML = `<div class="empty"><b>Collection not found</b>It may have been deleted.<div class="row-actions center"><a class="btn gold" href="#list">Back to the list</a></div></div>`; return; }
+  const list = colItems(c.id), done = list.filter(m => m.status === 'watched'), next = nextOf(c.id), st = colStatus(c);
+  const editable = canEdit(c), admin = isAdmin();
+  const purl = c.poster_url || list.find(m => m.poster_url)?.poster_url;
+  const scored = done.map(m => ({ m, a: avgOf(m) })).filter(x => x.a != null);
+  const avg = scored.length ? scored.reduce((s, x) => s + x.a, 0) / scored.length : null;
+  const best = scored.slice().sort((a, b) => b.a - a.a)[0];
+  const tab = ['all', 'watched', 'todo'].includes(colPageTab) ? colPageTab : 'all';
+  const shown = list.filter(m => tab === 'all' || (tab === 'watched' ? m.status === 'watched' : m.status !== 'watched'));
+  const grid = local.listView === 'grid';
+  const qi = queueIndex('c:' + c.id), cap = wheelCap();
+  el.innerHTML = `
+    <a class="back-link" href="#list">${ic('chevron-up')} Back to the list</a>
+    <div class="col-hero" style="--c:${esc(userColor(c.recommended_by))}">
+      <div class="col-hero-poster">${purl ? img(purl, 'poster-img', c.name) : ''}<span class="poster-fallback">${ic('library-big')}</span></div>
+      <div class="col-hero-info">
+        <div class="kicker">${ic('library-big')} Collection · ${list.length} movie${list.length === 1 ? '' : 's'}</div>
+        <h1>${esc(c.name)}</h1>
+        <div class="ph-meta">Recommended by ${ulink(c.recommended_by, true)} <span class="ct-status inline ${st.cls}">${st.html}</span></div>
+        ${c.note ? `<p class="ph-bio">“${esc(c.note)}”</p>` : ''}
+        <div class="col-progress"><div class="progress big"><i style="width:${list.length ? (done.length / list.length) * 100 : 0}%"></i></div><span><b>${done.length}</b> of ${list.length} watched</span></div>
+        <div class="col-hero-actions">
+          ${editable ? `<button class="btn ghost" data-cp="edit">${ic('pencil')} Edit</button>
+            <label class="toggle"><input type="checkbox" data-cp="wheel" ${c.on_wheel ? 'checked' : ''}><span></span> On the wheel</label>` : ''}
+          ${admin && c.on_wheel && next && cap ? (qi < cap ? `<button class="btn ghost" data-cp="toqueue">${ic('hourglass')} Send to queue</button>` : `<button class="btn gold" data-cp="towheel">${ic('ferris-wheel')} Put on wheel</button>`) : ''}
+        </div>
+      </div>
+    </div>
+    <div class="stat-row four">
+      <div class="stat"><b>${avg == null ? '—' : fmt(avg)}</b><span>average score</span></div>
+      <div class="stat"><b class="stat-title">${best ? esc(best.m.title) : '—'}</b><span>best part${best ? ' · ' + fmt(best.a) : ''}</span></div>
+      <div class="stat"><b>${list.length - done.length}</b><span>left to watch</span></div>
+      <div class="stat"><b class="stat-title">${next ? esc(next.title) : list.length ? 'All done' : '—'}</b><span>next up</span></div>
+    </div>
+    ${scored.length > 1 ? `<div class="card chart-card"><h3>Score by part</h3><div class="chart-wrap"><canvas id="colChart"></canvas></div></div>` : ''}
+    <div class="cp-bar">
+      <div class="segmented list-tabs" id="cpTabs">
+        <button data-cpt="all" class="${tab === 'all' ? 'active' : ''}">All <span class="pill">${list.length}</span></button>
+        <button data-cpt="todo" class="${tab === 'todo' ? 'active' : ''}">${ic('play')} To watch <span class="pill">${list.length - done.length}</span></button>
+        <button data-cpt="watched" class="${tab === 'watched' ? 'active' : ''}">${ic('check')} Watched <span class="pill">${done.length}</span></button>
+      </div>
+      <div class="segmented view-toggle" data-lvtoggle><button data-lv="list" class="${grid ? '' : 'active'}">${ic('list')} List</button><button data-lv="grid" class="${grid ? 'active' : ''}">${ic('layout-grid')} Grid</button></div>
+    </div>
+    ${editable ? `<div class="cp-add"><div class="combo"><input id="cpAdd" placeholder="Add a movie: search the list or type a new title…" autocomplete="off"><div class="combo-menu"></div></div></div>` : ''}
+    <div class="movie-list parts${grid ? ' grid' : ''}">${shown.length ? shown.map(m => {
+      const i = list.indexOf(m);
+      const mode = m.status === 'watched' ? 'history' : 'pool';
+      if (grid) return gridCard(m, { mode });
+      return `<div class="part"><div class="part-n${m === next ? ' next' : ''}">${i + 1}</div>${movieRow(m, { mode })}${editable ? `<div class="part-ctrl"><button class="icon-sq" data-part="up" data-pid="${esc(m.id)}" ${i === 0 ? 'disabled' : ''} title="Move earlier">${ic('chevron-up')}</button><button class="icon-sq" data-part="down" data-pid="${esc(m.id)}" ${i === list.length - 1 ? 'disabled' : ''} title="Move later">${ic('chevron-down')}</button></div>` : ''}</div>`;
+    }).join('') : `<p class="muted small">Nothing here.</p>`}</div>`;
+  $$('[data-lvtoggle]', el).forEach(t => t.addEventListener('click', e => { const b = e.target.closest('[data-lv]'); if (!b) return; local.listView = b.dataset.lv; saveLocal(); syncViewToggles(); renderView(); }));
+  const ch = $('#colChart');
+  if (ch) barChart('col', ch, scored.map(x => `${list.indexOf(x.m) + 1}. ${x.m.title.length > 14 ? x.m.title.slice(0, 13) + '…' : x.m.title}`), scored.map(x => +x.a.toFixed(2)), scored.map(() => userColor(c.recommended_by)), { max: 10, title: i => scored[i].m.title, label: v => `${fmt(v)} / 10` });
+  const add = $('#cpAdd');
+  if (add) combo(add, {
+    keepOpen: true,
+    options: q => {
+      const opts = S.items.filter(m => m.status === 'pool' && !m.collection_id)
+        .filter(m => !q || m.title.toLowerCase().includes(q) || uname(m.recommended_by).toLowerCase().includes(q)).slice(0, 7)
+        .map(m => ({ m, html: `${poster(m.poster_url, m.title, 'poster xs')}<span class="grow"><b>${esc(m.title)}</b>${m.year ? ` <span class="muted">${esc(m.year)}</span>` : ''}<br><span class="muted small">from the list · by ${esc(uname(m.recommended_by))}</span></span>${ic('plus')}` }));
+      if (q && !list.some(m => m.title.toLowerCase() === q)) opts.push({ title: add.value.trim(), html: `${ic('plus')}<span class="grow">Add “<b>${esc(add.value.trim())}</b>” as a new movie</span>` });
+      return opts;
+    },
+    onPick: o => {
+      const movies = list.map(m => ({ id: m.id, title: m.title }));
+      movies.push(o.m ? { id: o.m.id, title: o.m.title } : { title: o.title });
+      add.value = '';
+      saveColMovies(c, movies, `Added “${o.m ? o.m.title : o.title}” as part ${movies.length}`).catch(() => {});
+    },
+  });
+}
+$('#colPage').addEventListener('click', async e => {
+  const c = col(collectionId); if (!c) return;
+  const t = e.target.closest('[data-cpt]');
+  if (t) { colPageTab = t.dataset.cpt; renderCollectionPage(); return; }
+  const cp = e.target.closest('button[data-cp]');
+  if (cp) {
+    if (cp.dataset.cp === 'edit') openCollection(c.id);
+    else if (cp.dataset.cp === 'towheel' || cp.dataset.cp === 'toqueue') {
+      const listQ = queueEntries(), i = listQ.findIndex(x => x.id === 'c:' + c.id), cap = wheelCap(); if (i < 0) return;
+      const [ent] = listQ.splice(i, 1); listQ.splice(cp.dataset.cp === 'towheel' ? cap - 1 : cap, 0, ent);
+      act('queue.set', { order: listQ.map(x => ({ t: x.t, id: x.rid })), label: cp.dataset.cp === 'towheel' ? `put “${c.name}” on the wheel` : `took “${c.name}” off the wheel` }).catch(() => {});
+    }
+    return;
+  }
+  const p = e.target.closest('[data-part]');
+  if (p) {
+    const list = colItems(c.id), i = list.findIndex(m => m.id === p.dataset.pid), j = i + (p.dataset.part === 'up' ? -1 : 1);
+    if (i < 0 || j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    saveColMovies(c, list.map(m => ({ id: m.id, title: m.title }))).catch(() => {});
+  }
+});
+$('#colPage').addEventListener('change', e => {
+  if (e.target.matches('[data-cp="wheel"]')) act('collection.toggle', { id: collectionId, on_wheel: e.target.checked }).catch(() => renderCollectionPage());
+});
+
 /* ---------- wheel cap & queue ---------- */
-function queueRow(e, i, onWheel) {
-  const m = e.item, admin = isAdmin(), cap = wheelCap(), total = queueEntries().length;
+let qSel = new Set(), qSearch = '', qDrag = null;
+function qItem(e, i, onWheel) {
+  const m = e.item, admin = isAdmin();
   const p = m.poster_url || e.col?.poster_url;
-  const title = e.kind === 'col' ? `${ic('library-big')} ${esc(e.col.name)} <span class="muted small">· next: ${esc(m.title)}</span>` : esc(m.title) + (m.year ? ` <span class="muted small">${esc(m.year)}</span>` : '');
   const who = e.kind === 'col' ? e.col.recommended_by : m.recommended_by;
-  return `<div class="q-row${onWheel ? ' on' : ''}" data-qid="${esc(e.id)}">
+  const name = e.kind === 'col' ? e.col.name : m.title;
+  const href = e.kind === 'col' ? `#collection/${esc(e.col.id)}` : '';
+  const sel = qSel.has(e.id);
+  if (local.listView === 'grid') return `<div class="q-tile${sel ? ' sel' : ''}${onWheel ? ' on' : ''}" data-qid="${esc(e.id)}">
+    <div class="gposter" style="--c:${esc(userColor(who))}">${p ? img(p, 'poster-img', name) : ''}<span class="poster-fallback">${esc(name)}</span>
+      <span class="q-num">${i + 1}</span>
+      ${e.kind === 'col' ? `<span class="gcol">${ic('library-big')}</span>` : ''}
+      ${admin ? `<label class="q-check"><input type="checkbox" data-qsel ${sel ? 'checked' : ''}><span>${ic('check')}</span></label><span class="q-grip" data-grip title="Drag to move">${ic('list')}</span>` : ''}
+    </div>
+    <div class="gtitle" title="${esc(name)}"><span class="t">${href ? `<a href="${href}">${esc(name)}</a>` : esc(name)}</span></div>
+    <div class="gsub muted small">${e.kind === 'col' ? 'next: ' + esc(m.title) : esc(uname(who))}</div>
+  </div>`;
+  return `<div class="q-row${sel ? ' sel' : ''}${onWheel ? ' on' : ''}" data-qid="${esc(e.id)}">
+    ${admin ? `<span class="q-grip" data-grip title="Drag to move">${ic('list')}</span><label class="q-check"><input type="checkbox" data-qsel ${sel ? 'checked' : ''}><span>${ic('check')}</span></label>` : ''}
     <span class="q-n">${i + 1}</span>
-    ${poster(p, e.label, 'poster xs')}
-    <div class="q-main"><div class="q-title">${title}</div><div class="muted small">${ulink(who)}</div></div>
-    ${admin ? `<div class="q-ctrl">
-      <button class="icon-sq" data-q="up" ${i === 0 ? 'disabled' : ''} title="Move up">${ic('chevron-up')}</button>
-      <button class="icon-sq" data-q="down" ${i === total - 1 ? 'disabled' : ''} title="Move down">${ic('chevron-down')}</button>
-      ${onWheel
-        ? (cap ? `<button class="btn sm ghost" data-q="toqueue" title="Take it off the wheel — the first movie in the queue takes its place">${ic('hourglass')} To queue</button>` : '')
-        : `<button class="btn sm gold" data-q="towheel" title="Put it on the wheel — the last movie on the wheel goes back to the front of the queue">${ic('ferris-wheel')} On wheel</button>
-           <button class="icon-sq" data-q="top" title="Move to the front of the queue">${ic('arrow-up-to-line')}</button>`}
-    </div>` : ''}
+    ${poster(p, name, 'poster xs')}
+    <div class="q-main"><div class="q-title">${e.kind === 'col' ? `<a href="${href}">${ic('library-big')} ${esc(name)}</a> <span class="muted small">· next: ${esc(m.title)}</span>` : esc(name) + (m.year ? ` <span class="muted small">${esc(m.year)}</span>` : '')}</div>
+    <div class="muted small">${esc(uname(who))}</div></div>
+    ${admin ? `<button class="icon-sq q-quick" data-q="${onWheel ? 'toqueue' : 'towheel'}" title="${onWheel ? 'Send to the queue' : 'Put on the wheel'}">${ic(onWheel ? 'hourglass' : 'ferris-wheel')}</button>` : ''}
   </div>`;
 }
-function renderQueue() {
-  const all = queueEntries(), cap = wheelCap();
+function renderQueue(force = false) {
+  if (qDrag?.started) return;
+  const ae = document.activeElement;
+  if (!force && ae && $('#queueSection').contains(ae) && /INPUT/.test(ae.tagName) && ae.type !== 'checkbox') return;
+  const all = queueEntries(), cap = wheelCap(), admin = isAdmin();
+  qSel.forEach(id => { if (!all.some(e => e.id === id)) qSel.delete(id); });
+  const q = qSearch.trim().toLowerCase();
+  const match = e => !q || e.label.toLowerCase().includes(q) || e.item.title.toLowerCase().includes(q) || uname(e.kind === 'col' ? e.col.recommended_by : e.item.recommended_by).toLowerCase().includes(q);
   const onW = cap ? all.slice(0, cap) : all, inQ = cap ? all.slice(cap) : [];
-  const admin = isAdmin();
+  const col = (title, icon, items, offset, onWheel, count) => `
+    <div class="q-col ${onWheel ? 'wheel' : 'queue'}" data-qcol="${onWheel ? 'wheel' : 'queue'}">
+      <div class="q-col-head">${ic(icon)} ${title} <span class="pill">${count}</span></div>
+      <div class="q-col-body ${local.listView === 'grid' ? 'tiles' : ''}">${items.map((e, i) => match(e) ? qItem(e, i + offset, onWheel) : '').join('') || `<p class="muted small q-empty">${q ? 'No matches' : onWheel ? 'Nothing on the wheel' : 'The queue is empty — everything fits on the wheel'}</p>`}</div>
+    </div>`;
+  const n = qSel.size;
   $('#queueSection').innerHTML = `
-    <div class="card cap-card">
-      <div class="cap-info">
-        <h3>${ic('ferris-wheel')} Wheel cap</h3>
-        <p class="muted small">Add as many movies as you like — only the first ${cap ? `<b>${cap}</b>` : '<b>all</b>'} go on the wheel. A collection counts as 1. Everything else waits in the queue and moves up when a movie gets watched.</p>
+    <div class="q-top">
+      <div class="q-cap">
+        ${ic('ferris-wheel')}
+        ${admin ? `<form class="cap-form" id="capForm">
+          <label class="toggle sm"><input type="checkbox" id="capOn" ${cap ? 'checked' : ''}><span></span> Wheel cap</label>
+          <input type="number" id="capVal" min="1" max="500" value="${cap || 20}" ${cap ? '' : 'disabled'}>
+          <button class="btn sm gold">Save</button>
+        </form>` : `<span>Wheel cap: <b>${cap || 'none'}</b></span>`}
+        <span class="muted small q-cap-help">A collection counts as 1. The queue moves up when a movie gets watched.</span>
       </div>
-      ${admin ? `<form class="cap-form" id="capForm">
-        <label class="toggle"><input type="checkbox" id="capOn" ${cap ? 'checked' : ''}><span></span> Limit the wheel</label>
-        <input type="number" id="capVal" min="1" max="500" value="${cap || 20}" ${cap ? '' : 'disabled'}>
-        <button class="btn sm gold">Save</button>
-      </form>` : `<div class="cap-big">${cap || '∞'}</div>`}
+      <div class="q-tools">
+        <input class="search" id="qSearch" placeholder="Find a movie…" value="${esc(qSearch)}" autocomplete="off">
+        <div class="segmented view-toggle" data-lvtoggle><button data-lv="list" class="${local.listView === 'grid' ? '' : 'active'}">${ic('list')} List</button><button data-lv="grid" class="${local.listView === 'grid' ? 'active' : ''}">${ic('layout-grid')} Grid</button></div>
+        ${admin && cap && inQ.length > 1 ? `<button class="btn sm ghost" data-qa="shuffle">${ic('shuffle')} Shuffle queue</button><button class="btn sm ghost" data-qa="oldest">${ic('arrow-down-a-z')} Oldest first</button>` : ''}
+      </div>
+      ${admin ? `<div class="q-selbar${n ? ' show' : ''}">
+        <b>${n} selected</b>
+        ${cap ? `<button class="btn sm gold" data-qa="towheel">${ic('ferris-wheel')} To wheel</button><button class="btn sm ghost" data-qa="toqueue">${ic('hourglass')} To queue</button>` : ''}
+        ${n === 2 ? `<button class="btn sm ghost" data-qa="swap">${ic('shuffle')} Swap</button>` : ''}
+        <span class="q-moveto">Move to #<input type="number" id="qMoveTo" min="1" max="${all.length}" placeholder="1"><button class="btn sm ghost" data-qa="moveto">Go</button></span>
+        <button class="link" data-qa="clear">Clear</button>
+      </div>` : ''}
     </div>
-    <h3 class="section-title">${ic('ferris-wheel')} On the wheel <span class="pill">${onW.length}${cap ? ' / ' + cap : ''}</span></h3>
-    <div class="q-list">${onW.length ? onW.map((e, i) => queueRow(e, i, true)).join('') : '<p class="muted small">Nothing yet.</p>'}</div>
-    ${cap ? `<h3 class="section-title">${ic('hourglass')} Waiting in the queue <span class="pill">${inQ.length}</span></h3>
-    <div class="q-list">${inQ.length ? inQ.map((e, i) => queueRow(e, i + onW.length, false)).join('') : `<p class="muted small">The queue is empty — everything fits on the wheel.</p>`}</div>` : ''}
-    ${admin ? '' : '<p class="muted small q-note">Only admins can change the order or the cap.</p>'}`;
+    <div class="q-board${cap ? '' : ' single'}">
+      ${col('On the wheel', 'ferris-wheel', onW, 0, true, `${onW.length}${cap ? ' / ' + cap : ''}`)}
+      ${cap ? col('Waiting in the queue', 'hourglass', inQ, onW.length, false, inQ.length) : ''}
+    </div>
+    ${admin ? `<p class="muted small q-note">Drag ${ic('list')} to move · tick several to move them together · drop on the wheel and the last one there slides to the front of the queue.</p>` : '<p class="muted small q-note">Only admins can change the order or the cap.</p>'}`;
+  $$('[data-lvtoggle]', $('#queueSection')).forEach(t => t.addEventListener('click', e => { const b = e.target.closest('[data-lv]'); if (!b) return; local.listView = b.dataset.lv; saveLocal(); syncViewToggles(); renderQueue(true); }));
 }
-$('#queueSection').addEventListener('change', e => { if (e.target.id === 'capOn') $('#capVal').disabled = !e.target.checked; });
+async function commitQueue(list, label) {
+  try { await act('queue.set', { order: list.map(x => ({ t: x.t, id: x.rid })), label }); } catch (err) {}
+}
+$('#queueSection').addEventListener('change', e => {
+  if (e.target.id === 'capOn') $('#capVal').disabled = !e.target.checked;
+  if (e.target.matches('[data-qsel]')) { const id = e.target.closest('[data-qid]').dataset.qid; e.target.checked ? qSel.add(id) : qSel.delete(id); renderQueue(true); }
+});
+$('#queueSection').addEventListener('input', e => {
+  if (e.target.id !== 'qSearch') return;
+  qSearch = e.target.value; const pos = e.target.selectionStart; renderQueue(true);
+  const s2 = $('#qSearch'); s2.focus(); s2.setSelectionRange(pos, pos);
+});
 $('#queueSection').addEventListener('submit', async e => {
   if (e.target.id !== 'capForm') return;
   e.preventDefault();
@@ -1079,18 +1237,81 @@ $('#queueSection').addEventListener('submit', async e => {
   try { await act('settings.wheel', { wheel_cap: cap }); toast(cap ? `The wheel now holds ${cap}` : 'No cap — everything is on the wheel'); } catch (err) {}
 });
 $('#queueSection').addEventListener('click', async e => {
-  const b = e.target.closest('[data-q]'); if (!b) return;
-  const row = b.closest('[data-qid]'); const list = queueEntries(); const i = list.findIndex(x => x.id === row.dataset.qid);
-  if (i < 0) return;
-  const cap = wheelCap(); const [ent] = list.splice(i, 1);
-  let label = 'rearranged the queue';
-  const q = b.dataset.q;
-  if (q === 'up') list.splice(Math.max(0, i - 1), 0, ent);
-  else if (q === 'down') list.splice(Math.min(list.length, i + 1), 0, ent);
-  else if (q === 'top') { list.splice(cap, 0, ent); label = `moved “${ent.label}” to the front of the queue`; }
-  else if (q === 'towheel') { list.splice(cap - 1, 0, ent); label = `put “${ent.label}” on the wheel`; }
-  else if (q === 'toqueue') { list.splice(cap, 0, ent); label = `took “${ent.label}” off the wheel`; }
-  try { await act('queue.set', { order: list.map(x => ({ t: x.t, id: x.rid })), label }); } catch (err) {}
+  const cap = wheelCap();
+  const quick = e.target.closest('[data-q]');
+  if (quick) {
+    const list = queueEntries(), i = list.findIndex(x => x.id === quick.closest('[data-qid]').dataset.qid); if (i < 0) return;
+    const [ent] = list.splice(i, 1);
+    const toW = quick.dataset.q === 'towheel';
+    list.splice(Math.min(list.length, toW ? cap - 1 : cap), 0, ent);
+    return commitQueue(list, toW ? `put “${ent.label}” on the wheel` : `took “${ent.label}” off the wheel`);
+  }
+  const a = e.target.closest('[data-qa]'); if (!a) return;
+  let list = queueEntries();
+  const sel = list.filter(x => qSel.has(x.id));
+  const rest = () => list.filter(x => !qSel.has(x.id));
+  const done = (l, label) => { qSel.clear(); return commitQueue(l, label); };
+  switch (a.dataset.qa) {
+    case 'clear': qSel.clear(); renderQueue(true); return;
+    case 'towheel': { const r = rest(); r.splice(Math.max(0, Math.min(r.length, cap - sel.length)), 0, ...sel); return done(r, `put ${sel.length} on the wheel`); }
+    case 'toqueue': { const r = rest(); r.splice(Math.min(r.length, cap), 0, ...sel); return done(r, `sent ${sel.length} to the queue`); }
+    case 'swap': { if (sel.length !== 2) return; const i = list.indexOf(sel[0]), j = list.indexOf(sel[1]); [list[i], list[j]] = [list[j], list[i]]; return done(list, `swapped “${sel[0].label}” and “${sel[1].label}”`); }
+    case 'moveto': { const n = Math.max(1, Math.min(list.length, +$('#qMoveTo').value || 0)); if (!$('#qMoveTo').value) { toast('Type a position number'); return; } const r = rest(); r.splice(Math.min(r.length, n - 1), 0, ...sel); return done(r, `moved ${sel.length} to #${n}`); }
+    case 'shuffle': { const head = list.slice(0, cap), tail = shuffled(list.slice(cap)); return commitQueue([...head, ...tail], 'shuffled the queue'); }
+    case 'oldest': { const head = list.slice(0, cap), tail = list.slice(cap).sort((x, y) => x.at - y.at); return commitQueue([...head, ...tail], 'sorted the queue oldest first'); }
+  }
+});
+// drag & drop (mouse + touch) using pointer events on the grip
+$('#queueSection').addEventListener('pointerdown', e => {
+  const grip = e.target.closest('[data-grip]'); if (!grip || !isAdmin()) return;
+  const item = grip.closest('[data-qid]');
+  e.preventDefault();
+  qDrag = { id: item.dataset.qid, el: item, x0: e.clientX, y0: e.clientY, started: false, ghost: null, target: null, pos: null, scrollT: null };
+  grip.setPointerCapture?.(e.pointerId);
+});
+window.addEventListener('pointermove', e => {
+  const d = qDrag; if (!d) return;
+  if (!d.started) {
+    if (Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5) return;
+    d.started = true;
+    const r = d.el.getBoundingClientRect();
+    d.dx = e.clientX - r.left; d.dy = e.clientY - r.top;
+    d.ghost = d.el.cloneNode(true); d.ghost.classList.add('q-ghost'); d.ghost.style.width = r.width + 'px';
+    document.body.appendChild(d.ghost); d.el.classList.add('q-dragging'); document.body.classList.add('q-is-dragging');
+  }
+  d.ghost.style.transform = `translate(${e.clientX - d.dx}px, ${e.clientY - d.dy}px)`;
+  $$('.q-drop-before, .q-drop-after, .q-drop-col').forEach(x => x.classList.remove('q-drop-before', 'q-drop-after', 'q-drop-col'));
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  const row = under?.closest('#queueSection [data-qid]'), colEl = under?.closest('#queueSection [data-qcol]');
+  d.target = null; d.pos = null;
+  if (row && row !== d.el) {
+    const r = row.getBoundingClientRect(), tile = row.classList.contains('q-tile');
+    d.pos = (tile ? e.clientX < r.left + r.width / 2 : e.clientY < r.top + r.height / 2) ? 'before' : 'after';
+    d.target = { id: row.dataset.qid }; row.classList.add('q-drop-' + d.pos);
+  } else if (colEl) { d.target = { col: colEl.dataset.qcol }; colEl.classList.add('q-drop-col'); }
+  // auto-scroll the column under the pointer
+  const body = colEl?.querySelector('.q-col-body');
+  clearInterval(d.scrollT);
+  if (body) {
+    const br = body.getBoundingClientRect(), edge = 50;
+    const v = e.clientY < br.top + edge ? -12 : e.clientY > br.bottom - edge ? 12 : 0;
+    if (v) d.scrollT = setInterval(() => { body.scrollTop += v; }, 16);
+  }
+});
+window.addEventListener('pointerup', () => {
+  const d = qDrag; if (!d) return;
+  qDrag = null; clearInterval(d.scrollT);
+  d.ghost?.remove(); document.body.classList.remove('q-is-dragging');
+  $$('.q-dragging, .q-drop-before, .q-drop-after, .q-drop-col').forEach(x => x.classList.remove('q-dragging', 'q-drop-before', 'q-drop-after', 'q-drop-col'));
+  if (!d.started || !d.target) return;
+  const list = queueEntries(), cap = wheelCap(), i = list.findIndex(x => x.id === d.id); if (i < 0) return;
+  const [ent] = list.splice(i, 1);
+  let at;
+  if (d.target.id) { const t = list.findIndex(x => x.id === d.target.id); if (t < 0) return; at = d.pos === 'before' ? t : t + 1; }
+  else at = d.target.col === 'wheel' && cap ? Math.min(list.length, cap - 1) : list.length;
+  if (at === i) return;
+  list.splice(at, 0, ent);
+  commitQueue(list, `moved “${ent.label}” to #${at + 1}`);
 });
 $('#queueLine').addEventListener('click', () => { local.listTab = 'queue'; saveLocal(); });
 $('#listTabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (!b) return; local.listTab = b.dataset.tab; saveLocal(); renderList(); });
@@ -1151,8 +1372,7 @@ document.addEventListener('click', async e => {
   if (colCard) {
     const cid = colCard.dataset.col;
     if (e.target.closest('[data-coledit]')) { openCollection(cid); return; }
-    const cm = e.target.closest('.cm');
-    if (cm) { const m = S.items.find(x => x.id === cm.dataset.id); if (m?.status === 'watched') openWatch(m.id, 'rate'); else if (m) openAdd(m.id); }
+    return;
   }
 });
 document.addEventListener('change', e => {
@@ -1192,21 +1412,36 @@ function periodLabel(type, start, end) {
   return String(s.getFullYear());
 }
 const inRange = (m, r) => ts(m.watched_at) >= r.start && ts(m.watched_at) < r.end;
+// Taste score: a "Bayesian" average. Everyone starts with `strength` imaginary movies at the crew's
+// average, then their real movies pull it up or down. One lucky pick can't beat a solid track record.
+const tasteRules = () => ({ strength: 3, min_week: 1, min_month: 2, min_year: 4, ...(S.settings?.taste || {}) });
+let _cmFor = null, _cm = 7;
+function crewMean() {
+  const key = S.items.length + ':' + S.version + ':' + local.ignoreSelf;
+  if (_cmFor === key) return _cm;
+  const avgs = watched().map(m => avgOf(m, local.ignoreSelf ? m.recommended_by : null)).filter(a => a != null);
+  _cm = avgs.length ? avgs.reduce((a, b) => a + b, 0) / avgs.length : 7; _cmFor = key;
+  return _cm;
+}
 function statsFor(uid, range = { start: 0, end: Infinity }) {
   const movies = watched().filter(m => m.recommended_by === uid && inRange(m, range));
+  const movieAvgs = movies.map(m => avgOf(m, local.ignoreSelf ? uid : null)).filter(a => a != null);
+  const k = tasteRules().strength;
+  const taste = movieAvgs.length ? (k * crewMean() + movieAvgs.reduce((a, b) => a + b, 0)) / (k + movieAvgs.length) : null;
   const vals = [];
   movies.forEach(m => Object.entries(m.ratings || {}).forEach(([k, v]) => { if (v > 0 && !(local.ignoreSelf && k === uid)) vals.push(v); }));
   const total = vals.reduce((a, b) => a + b, 0);
   const best = movies.map(m => ({ m, a: avgOf(m, local.ignoreSelf ? uid : null) })).filter(x => x.a != null).sort((a, b) => b.a - a.a)[0];
-  return { u: user(uid), id: uid, count: movies.length, ratings: vals.length, total, avg: vals.length ? total / vals.length : null, best, movies };
+  return { u: user(uid), id: uid, count: movies.length, rated: movieAvgs.length, ratings: vals.length, total, avg: vals.length ? total / vals.length : null, taste, best, movies };
 }
 const computeBoard = range => S.users.map(u => statsFor(u.id, range)).filter(r => r.count > 0);
 function sortBoard(rows) {
-  const key = { avg: r => r.avg ?? -1, total: r => r.total, count: r => r.count }[boardSort];
-  return rows.sort((a, b) => key(b) - key(a) || (b.avg ?? -1) - (a.avg ?? -1) || b.ratings - a.ratings);
+  const key = { taste: r => r.taste ?? -1, avg: r => r.avg ?? -1, total: r => r.total, count: r => r.count }[boardSort];
+  return rows.sort((a, b) => key(b) - key(a) || (b.taste ?? -1) - (a.taste ?? -1) || b.count - a.count);
 }
-const metric = r => (boardSort === 'avg' ? (r.avg == null ? '—' : fmt(r.avg)) : boardSort === 'total' ? fmt(r.total) : r.count);
-const metricLabel = () => ({ avg: 'avg rating', total: 'total points', count: 'movies watched' }[boardSort]);
+const fmt2 = n => (Math.round(n * 100) / 100).toFixed(2);
+const metric = r => (boardSort === 'taste' ? (r.taste == null ? '—' : fmt2(r.taste)) : boardSort === 'avg' ? (r.avg == null ? '—' : fmt(r.avg)) : boardSort === 'total' ? fmt(r.total) : r.count);
+const metricLabel = () => ({ taste: 'taste score', avg: 'avg rating', total: 'total points', count: 'movies watched' }[boardSort]);
 function renderBoard() {
   const range = periodRange(boardPeriod, periodOffset);
   $('#periodNav').classList.toggle('hidden', boardPeriod === 'all');
@@ -1224,19 +1459,20 @@ function renderBoard() {
       <div class="pname">${esc(uname(r.id))}</div><div class="pval">${metric(r)}</div><div class="psub">${metricLabel()}</div>
     </a>`).join('')
     : `<div class="empty" style="grid-column:1/-1"><b>No scores ${boardPeriod === 'all' ? 'yet' : 'for this ' + boardPeriod}</b>${boardPeriod === 'all' ? 'Watch and rate a few movies to start the leaderboard.' : 'Nobody watched and rated a movie in this period.'}</div>`;
-  const colIdx = { avg: 2, total: 3, count: 4 }[boardSort];
+  const colIdx = { taste: 1, avg: 2, total: 3, count: 4 }[boardSort];
   $('#boardTable').innerHTML = rows.length ? `
-    <thead><tr><th></th><th>Recommender</th><th class="num">Avg</th><th class="num">Points</th><th class="num">Movies</th><th class="num">Ratings</th></tr></thead>
+    <thead><tr><th></th><th>Recommender</th><th class="num" title="Taste score — rewards a track record, not one lucky pick">Taste</th><th class="num">Avg</th><th class="num">Points</th><th class="num">Movies</th><th class="num">Ratings</th></tr></thead>
     <tbody>${rows.map((r, i) => `<tr>
       <td class="rank">${i + 1}</td>
       <td><div class="who">${ulink(r.id, true)}</div>${r.best ? `<div class="muted small best">Best: ${esc(r.best.m.title)} (${fmt(r.best.a)})</div>` : ''}</td>
+      <td class="num ${colIdx === 1 ? 'sortcol' : ''}">${r.taste == null ? '—' : fmt2(r.taste)}</td>
       <td class="num ${colIdx === 2 ? 'sortcol' : ''}">${r.avg == null ? '—' : fmt(r.avg)}</td>
       <td class="num ${colIdx === 3 ? 'sortcol' : ''}">${fmt(r.total)}</td>
       <td class="num ${colIdx === 4 ? 'sortcol' : ''}">${r.count}</td>
       <td class="num">${r.ratings}</td></tr>`).join('')}</tbody>` : '<tbody><tr><td class="muted">Nobody on the board yet.</td></tr></tbody>';
-  $('#chartTitle').textContent = { avg: 'Average rating by recommender', total: 'Total points by recommender', count: 'Movies watched by recommender' }[boardSort];
-  const vals = rows.map(r => boardSort === 'avg' ? +(r.avg ?? 0).toFixed(2) : boardSort === 'total' ? +r.total.toFixed(1) : r.count);
-  barChart('bar', $('#boardChart'), rows.map(r => uname(r.id)), vals, rows.map(r => userColor(r.id)), { max: boardSort === 'avg' ? 10 : undefined, label: v => `${fmt(v)} ${metricLabel()}` });
+  $('#chartTitle').textContent = { taste: 'Taste score by recommender', avg: 'Average rating by recommender', total: 'Total points by recommender', count: 'Movies watched by recommender' }[boardSort];
+  const vals = rows.map(r => boardSort === 'taste' ? +(r.taste ?? 0).toFixed(2) : boardSort === 'avg' ? +(r.avg ?? 0).toFixed(2) : boardSort === 'total' ? +r.total.toFixed(1) : r.count);
+  barChart('bar', $('#boardChart'), rows.map(r => uname(r.id)), vals, rows.map(r => userColor(r.id)), { max: boardSort === 'avg' || boardSort === 'taste' ? 10 : undefined, label: v => `${fmt(v)} ${metricLabel()}` });
   const hist = watched().slice().reverse().filter(m => avgOf(m) != null && inRange(m, range));
   barChart('line', $('#timelineChart'), hist.map(m => m.title.length > 18 ? m.title.slice(0, 17) + '…' : m.title), hist.map(m => +avgOf(m).toFixed(2)), hist.map(m => userColor(m.recommended_by)),
     { max: 10, title: i => hist[i].title, label: (v, i) => `${fmt(v)} / 10 · by ${uname(hist[i].recommended_by)}` });
@@ -1262,9 +1498,10 @@ $('#periodPrev').addEventListener('click', () => { periodOffset--; renderBoard()
 $('#periodNext').addEventListener('click', () => { if (periodOffset < 0) { periodOffset++; renderBoard(); } });
 
 /* ---------- trophies ---------- */
-function winnerOf(range) {
-  const rows = computeBoard(range).filter(r => r.avg != null);
-  rows.sort((a, b) => b.avg - a.avg || b.ratings - a.ratings || b.count - a.count);
+function winnerOf(range, type) {
+  const min = type ? tasteRules()['min_' + type] || 1 : 1;
+  const rows = computeBoard(range).filter(r => r.taste != null && r.rated >= min);
+  rows.sort((a, b) => b.taste - a.taste || b.rated - a.rated || (b.avg ?? 0) - (a.avg ?? 0));
   return rows[0] || null;
 }
 function allTrophies() {
@@ -1276,7 +1513,7 @@ function allTrophies() {
       const r = periodRange(type, off);
       if (r.end <= first) break;
       if (r.end > now) continue;
-      const w = winnerOf(r);
+      const w = winnerOf(r, type);
       if (w) out.push({ type, range: r, w });
     }
   });
@@ -1289,23 +1526,45 @@ function trophyCounts(all = allTrophies()) {
   all.forEach(t => { const c = counts[t.w.id] ||= { week: 0, month: 0, year: 0 }; c[t.type]++; });
   return counts;
 }
+function renderTrophyRules() {
+  const r = tasteRules(), admin = isAdmin();
+  $('#trophyRules').innerHTML = `
+    <div class="rules-text">
+      <h3>${ic('trophy')} How winners are picked</h3>
+      <p class="muted small">Winners have the best <b>taste score</b>: everyone starts with <b>${r.strength}</b> imaginary movie${r.strength === 1 ? '' : 's'} at the crew average (${fmt(crewMean())}), then each of their rated picks pulls the score up or down. More good picks = a stronger score, so one lucky movie can't beat a solid track record.
+      To win you need at least <b>${r.min_week}</b> rated pick${r.min_week === 1 ? '' : 's'} in the week, <b>${r.min_month}</b> in the month and <b>${r.min_year}</b> in the year.</p>
+    </div>
+    ${admin ? `<form class="rules-form" id="rulesForm">
+      <label>Strength<input type="number" id="ruStrength" min="0" max="50" value="${r.strength}"></label>
+      <label>Min / week<input type="number" id="ruWeek" min="1" max="20" value="${r.min_week}"></label>
+      <label>Min / month<input type="number" id="ruMonth" min="1" max="50" value="${r.min_month}"></label>
+      <label>Min / year<input type="number" id="ruYear" min="1" max="200" value="${r.min_year}"></label>
+      <button class="btn sm gold">Save rules</button>
+    </form>` : ''}`;
+}
+$('#trophyRules').addEventListener('submit', async e => {
+  if (e.target.id !== 'rulesForm') return;
+  e.preventDefault();
+  try { await act('settings.taste', { strength: $('#ruStrength').value, min_week: $('#ruWeek').value, min_month: $('#ruMonth').value, min_year: $('#ruYear').value }); toast('Trophy rules saved — trophies recalculated'); } catch (err) {}
+});
 function renderTrophies() {
+  renderTrophyRules();
   const all = allTrophies();
   $('#champs').innerHTML = ['week', 'month', 'year'].map(type => {
     const last = all.find(t => t.type === type);
-    const live = winnerOf(periodRange(type, 0));
+    const live = winnerOf(periodRange(type, 0), type);
     const when = { week: 'this week', month: 'this month', year: 'this year' }[type];
-    const leading = live ? `<div class="leading">${avatar(live.id)} <span><b>${esc(uname(live.id))}</b> is leading ${when} · ${fmt(live.avg)}</span></div>` : `<div class="leading">No rated movies ${when} yet</div>`;
+    const leading = live ? `<div class="leading">${avatar(live.id)} <span><b>${esc(uname(live.id))}</b> is leading ${when} · ${fmt2(live.taste)}</span></div>` : `<div class="leading">Nobody qualifies ${when} yet${tasteRules()['min_' + type] > 1 ? ` (needs ${tasteRules()['min_' + type]}+ rated picks)` : ''}</div>`;
     if (!last) return `<div class="champ empty-champ"><div class="kind">${KIND[type]}</div><div class="cup">${CUPS[type]}</div><div class="cname muted">Not awarded yet</div><div class="cperiod">Handed out when the ${type} ends</div>${leading}</div>`;
     return `<a class="champ" href="#profile/${esc(last.w.id)}"><div class="kind">${KIND[type]}</div><div class="cup">${CUPS[type]}</div>${avatar(last.w.id, 'lg')}
       <div class="cname">${esc(uname(last.w.id))}</div><div class="cperiod">${esc(last.range.label)}</div>
-      <div class="cval">${fmt(last.w.avg)} avg · ${last.w.count} movie${last.w.count === 1 ? '' : 's'}${last.w.best ? ' · best: ' + esc(last.w.best.m.title) : ''}</div>${leading}</a>`;
+      <div class="cval">${fmt2(last.w.taste)} taste · ${fmt(last.w.avg)} avg · ${last.w.count} movie${last.w.count === 1 ? '' : 's'}${last.w.best ? ' · best: ' + esc(last.w.best.m.title) : ''}</div>${leading}</a>`;
   }).join('');
   const counts = trophyCounts(all);
   const ppl = S.users.filter(u => counts[u.id]).sort((a, b) => { const A = counts[a.id], B = counts[b.id]; return B.year - A.year || B.month - A.month || B.week - A.week; });
   $('#cabinet').innerHTML = ppl.length ? ppl.map(u => { const c = counts[u.id]; return `<div class="cab-row">${ulink(u.id, true)}<div class="cab-count">${c.year ? `<span class="y">${CUPS.year} ${c.year}</span>` : ''}${c.month ? `<span>${CUPS.month} ${c.month}</span>` : ''}${c.week ? `<span>${CUPS.week} ${c.week}</span>` : ''}</div></div>`; }).join('')
     : `<p class="muted small">Empty for now. The first trophy is handed out when the first week with rated movies ends.</p>`;
-  $('#hallOfFame').innerHTML = all.length ? all.map(t => `<div class="hof-row"><div class="hic">${CUPS[t.type]}</div><div>${ulink(t.w.id)}<div class="s">${KIND[t.type].replace('Best taste of the ', 'Best of the ')} · ${esc(t.range.label)}</div></div><div class="v">${fmt(t.w.avg)}</div></div>`).join('') : `<p class="muted small">No trophies yet.</p>`;
+  $('#hallOfFame').innerHTML = all.length ? all.map(t => `<div class="hof-row"><div class="hic">${CUPS[t.type]}</div><div>${ulink(t.w.id)}<div class="s">${KIND[t.type].replace('Best taste of the ', 'Best of the ')} · ${esc(t.range.label)}</div></div><div class="v">${fmt2(t.w.taste)}</div></div>`).join('') : `<p class="muted small">No trophies yet.</p>`;
 }
 
 /* ---------- crew ---------- */
@@ -1316,7 +1575,7 @@ function renderCrew() {
     return `<div class="crew-card${u.id === S.me.id ? ' me' : ''}${u.blocked ? ' blocked' : ''}">
       <a class="crew-link" href="#profile/${esc(u.id)}">
         ${avatar(u.id, 'xl')}
-        <div class="crew-name">${esc(u.display_name)}${u.role === 'admin' ? ' <span class="role-badge">Admin</span>' : u.role === 'viewer' ? ' <span class="role-badge member">View only</span>' : ''}${u.blocked ? ' <span class="role-badge blocked">Blocked</span>' : ''}</div>
+        <div class="crew-name">${esc(u.display_name)}${u.role === 'admin' ? ' <span class="role-badge">Admin</span>' : u.role === 'viewer' ? ' <span class="role-badge member">View only</span>' : ''}${u.blocked ? ' <span class="role-badge blocked">Blocked</span>' : ''}${u.has_password ? ` <span class="lock-badge" title="Protected with a password">${ic('lock')}</span>` : ''}</div>
         ${u.username ? `<div class="muted small">@${esc(u.username)}</div>` : ''}
         <div class="crew-stats"><span><b>${recs}</b> picks</span><span><b>${st.avg == null ? '—' : fmt(st.avg)}</b> avg</span>${c ? `<span>${c.year ? CUPS.year + c.year + ' ' : ''}${c.month ? CUPS.month + c.month + ' ' : ''}${c.week ? CUPS.week + c.week : ''}</span>` : ''}</div>
       </a>
@@ -1355,7 +1614,8 @@ function openNewUser() {
 }
 function setRolePick(sel, role) { $$(sel + ' button').forEach(b => b.classList.toggle('active', b.dataset.role === role)); }
 function updateNuRole() {
-  $('#nuPassWrap').classList.toggle('hidden', nuRole !== 'admin');
+  $('#nuPassHint').textContent = nuRole === 'admin' ? '(required for admins — 6+ characters)' : '(optional — leave empty to log in with just the username)';
+  $('#nuPass').placeholder = nuRole === 'admin' ? '6+ characters' : 'No password';
   $('#nuRoleHelp').textContent = ROLE_HELP[nuRole];
 }
 $('#nuRole').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; nuRole = b.dataset.role; setRolePick('#nuRole', nuRole); updateNuRole(); });
@@ -1365,10 +1625,10 @@ $('#nuForm').addEventListener('submit', async e => {
   e.preventDefault();
   try {
     const username = $('#nuUser').value.trim();
-    await act('user.create', { username, display_name: $('#nuName').value, avatar_url: $('#nuAvatar').value, role: nuRole, password: nuRole === 'admin' ? $('#nuPass').value : undefined });
-    delete $('#nuName').dataset.touched;
+    await act('user.create', { username, display_name: $('#nuName').value, avatar_url: $('#nuAvatar').value, role: nuRole, password: $('#nuPass').value || undefined });
+    delete $('#nuName').dataset.touched; $('#nuPass').value = '';
     closeModal('newUser');
-    toast(`Added! They log in with “${username.toLowerCase()}”${nuRole === 'admin' ? ' + the password you set' : nuRole === 'viewer' ? ' (view only)' : ''}`);
+    toast(`Added! They log in with “${username.toLowerCase()}”${$('#nuPass').value ? ' + the password you set' : ''}${nuRole === 'viewer' ? ' (view only)' : ''}`);
   } catch (err) {}
 });
 
@@ -1398,7 +1658,7 @@ function renderProfile() {
       ${avatar(u.id, 'xxl')}
       <div class="ph-info">
         <h1>${esc(u.display_name)}</h1>
-        <div class="ph-meta"><span class="role-badge${u.role === 'admin' ? '' : ' member'}">${u.role === 'viewer' ? ic('eye') + ' View only' : ROLE_LABEL[u.role] || 'Member'}</span>${u.blocked ? '<span class="role-badge blocked">' + ic('ban') + ' Blocked from logging in</span>' : ''}${u.username ? `<span class="muted">@${esc(u.username)}</span>` : ''}<span class="muted">Joined ${dateStr(u.created_at)}</span></div>
+        <div class="ph-meta"><span class="role-badge${u.role === 'admin' ? '' : ' member'}">${u.role === 'viewer' ? ic('eye') + ' View only' : ROLE_LABEL[u.role] || 'Member'}</span>${u.blocked ? '<span class="role-badge blocked">' + ic('ban') + ' Blocked from logging in</span>' : ''}${u.username ? `<span class="muted">@${esc(u.username)}</span>` : ''}${u.has_password ? `<span class="lock-badge" title="Protected with a password">${ic('lock')} Password</span>` : ''}<span class="muted">Joined ${dateStr(u.created_at)}</span></div>
         ${u.bio ? `<p class="ph-bio">${esc(u.bio)}</p>` : ''}
         <div class="ph-trophies">${counts.year ? `<span class="tro y">${CUPS.year} ${counts.year}</span>` : ''}${counts.month ? `<span class="tro">${CUPS.month} ${counts.month}</span>` : ''}${counts.week ? `<span class="tro">${CUPS.week} ${counts.week}</span>` : ''}</div>
       </div>
@@ -1409,7 +1669,7 @@ function renderProfile() {
     </div>
     <div class="stat-row">
       <div class="stat"><b>${st.avg == null ? '—' : fmt(st.avg)}</b><span>avg rating of their picks</span></div>
-      <div class="stat"><b>${fmt(st.total)}</b><span>total points</span></div>
+      <div class="stat" title="Rewards a track record, not one lucky pick"><b>${st.taste == null ? '—' : fmt2(st.taste)}</b><span>taste score</span></div>
       <div class="stat"><b>${watchedPicks.length}</b><span>picks watched</span></div>
       <div class="stat"><b>${onWheel.length + cols.length}</b><span>still to watch</span></div>
       <div class="stat"><b>${givenAvg == null ? '—' : fmt(givenAvg)}</b><span>avg score they give${critic ? ` · ${critic}` : ''}</span></div>
@@ -1421,7 +1681,7 @@ function renderProfile() {
       </div>
       <div class="card">
         <h3>Trophies</h3>
-        ${trophies.length ? `<div class="hof">${trophies.map(t => `<div class="hof-row"><div class="hic">${CUPS[t.type]}</div><div><div class="t">${KIND[t.type]}</div><div class="s">${esc(t.range.label)}</div></div><div class="v">${fmt(t.w.avg)}</div></div>`).join('')}</div>` : '<p class="muted small">No trophies yet — recommend something great!</p>'}
+        ${trophies.length ? `<div class="hof">${trophies.map(t => `<div class="hof-row"><div class="hic">${CUPS[t.type]}</div><div><div class="t">${KIND[t.type]}</div><div class="s">${esc(t.range.label)}</div></div><div class="v">${fmt2(t.w.taste)}</div></div>`).join('')}</div>` : '<p class="muted small">No trophies yet — recommend something great!</p>'}
       </div>
     </div>
     <div class="segmented list-tabs profile-tabs" id="profileTabs">
@@ -1429,8 +1689,9 @@ function renderProfile() {
       <button data-ptab="seen" class="${ptab === 'seen' ? 'active' : ''}">${ic('eye')} Seen before <span class="pill">${seenBefore.length}</span></button>
       <button data-ptab="watched" class="${ptab === 'watched' ? 'active' : ''}">${ic('popcorn')} Watched picks <span class="pill">${watchedPicks.length}</span></button>
     </div>
+    <div class="segmented view-toggle ptab-view" data-lvtoggle><button data-lv="list" class="${gridMode ? '' : 'active'}">${ic('list')} List</button><button data-lv="grid" class="${gridMode ? 'active' : ''}">${ic('layout-grid')} Grid</button></div>
     <div class="ptab-body">${ptab === 'wheel' ? `
-    <div class="movie-list">${onWheel.length || cols.length ? onWheel.map(m => movieRow(m)).join('') + cols.map(c => `<div class="movie"><div class="poster sm">${c.poster_url ? img(c.poster_url, 'poster-img') : ''}<span class="poster-fallback">${ic('library-big')}</span></div><div class="movie-main"><div class="movie-title">${ic('library-big')} ${esc(c.name)}</div><div class="movie-sub muted">${colItems(c.id).filter(m => m.status === 'watched').length} of ${colItems(c.id).length} watched</div></div><div class="movie-actions"><a class="btn sm ghost" href="#list">View</a></div></div>`).join('') : '<p class="muted small">Nothing right now.</p>'}</div>` : ptab === 'seen' ? `
+    ${cards(onWheel, () => 'pool')}${cols.length ? `<div class="col-rows" style="margin-top:8px">${cols.map(c => colCardHtml(c)).join('')}</div>` : ''}${!onWheel.length && !cols.length ? '<p class="muted small">Nothing right now.</p>' : ''}
     ${u.id === S.me.id ? `<form class="seen-add" id="seenAdd">
       <input id="saTitle" placeholder="Seen a movie that isn't on the list? Add it here…" autocomplete="off" required>
       <input id="saYear" placeholder="Year" inputmode="numeric" maxlength="6">
@@ -1438,7 +1699,7 @@ function renderProfile() {
       <button class="btn gold">${ic('plus')} Add</button>
     </form>` : ''}
     ${seenBefore.length ? cards(seenBefore, m => (m.status === 'watched' ? 'history' : m.status === 'seen' ? 'seen' : 'pool')) : `<p class="muted small">${u.id === S.me.id ? 'Mark “I’ve seen it before” on any movie, or add movies that aren’t on the list above.' : 'Nothing marked yet.'}</p>`}` : `
-    <div class="movie-list">${watchedPicks.length ? watchedPicks.map(m => movieRow(m, { mode: 'history' })).join('') : '<p class="muted small">None yet.</p>'}</div>`}</div>`;
+    ${watchedPicks.length ? cards(watchedPicks, () => 'history') : '<p class="muted small">None yet.</p>'}`}</div>`;
   const ch = $('#profileChart');
   if (ch) {
     const list = watchedPicks.slice().reverse().filter(m => avgOf(m) != null);
@@ -1446,6 +1707,7 @@ function renderProfile() {
       { max: 10, title: i => list[i].title, label: (v, i) => `${fmt(v)} / 10 · ${dateStr(list[i].watched_at)}` });
   }
   $('#editProfileBtn')?.addEventListener('click', () => openProfileEdit(u.id));
+  $$('[data-lvtoggle]', el).forEach(t => t.addEventListener('click', e => { const b = e.target.closest('[data-lv]'); if (!b) return; local.listView = b.dataset.lv; saveLocal(); syncViewToggles(); renderProfile(); }));
   $('#profileTabs')?.addEventListener('click', e => { const b = e.target.closest('[data-ptab]'); if (!b) return; profileTab = b.dataset.ptab; renderProfile(); });
   $('#seenAdd')?.addEventListener('submit', async e => {
     e.preventDefault();
@@ -1464,23 +1726,42 @@ function openProfileEdit(id) {
   peId = id; peRole = u.role; peColor = u.color || COLORS[0];
   const self = id === S.me.id;
   $('#peHead').textContent = self ? 'Edit my profile' : `Edit ${u.display_name}`;
+  $('#pePwOn').checked = !!u.has_password || u.role === 'admin';
   $('#peName').value = u.display_name; $('#peAvatar').value = u.avatar_url || ''; $('#peBio').value = u.bio || '';
   $('#peColors').innerHTML = COLORS.map(c => `<button type="button" class="sw${c === peColor ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('');
   $('#peAdmin').classList.toggle('hidden', !isAdmin());
   $('#peUser').value = u.username || '';
   setRolePick('#peRole', peRole); $('#pePass').value = ''; updatePeRole(u);
-  $('#peSelfPw').classList.toggle('hidden', !(self && isAdmin()));
-  $('#peMyPass').value = '';
+  $('#pePw1').value = ''; $('#pePw2').value = '';
+  updatePwBox(u);
   $('#peDelete').classList.toggle('hidden', !isAdmin() || self);
   $('#peBlockWrap').classList.toggle('hidden', self);
   $('#peAllowed').checked = !u.blocked;
   updatePeAvatar();
   openModal('profileEdit');
 }
+function updatePwBox(u = user(peId)) {
+  const self = u.id === S.me.id, willBeAdmin = (isAdmin() ? peRole : u.role) === 'admin';
+  const has = !!u.has_password;
+  $('#pePwBox').classList.toggle('hidden', !self && !isAdmin());
+  $('#pePwTitle').textContent = self ? 'My password' : `${u.display_name}'s password`;
+  $('#pePwToggle').classList.toggle('hidden', willBeAdmin);
+  if (willBeAdmin) $('#pePwOn').checked = true;
+  const on = $('#pePwOn').checked;
+  $('#pePwToggleText').textContent = self ? 'Protect my profile with a password' : 'Protect this profile with a password';
+  $('#pePwFields').classList.toggle('hidden', !on);
+  $('#pePw1').placeholder = has ? 'New password — leave empty to keep the current one' : 'Password (6+ characters)';
+  $('#pePwHelp').textContent = willBeAdmin
+    ? (has ? 'Admins always need a password. Type a new one to change it, or leave it empty to keep it.' : 'Admins always need a password — set one to make them admin.')
+    : on ? (has ? 'Logging in needs the username and this password. Turn it off to go back to username only.' : 'Once saved, logging in needs the username and this password. Other devices get signed out.')
+    : (has ? 'Turning this off removes the password — the username alone will log in again.' : 'Right now just the username logs in. Turn this on to require a password too.');
+}
+$('#pePwOn').addEventListener('change', () => updatePwBox());
 function updatePeRole(u = user(peId)) {
   const becomingAdmin = peRole === 'admin' && u.role !== 'admin';
   const resetAdmin = peRole === 'admin' && u.role === 'admin' && u.id !== S.me.id;
-  $('#pePassWrap').classList.toggle('hidden', !(becomingAdmin || resetAdmin));
+  $('#pePassWrap').classList.add('hidden'); void becomingAdmin; void resetAdmin;
+  if ($('#pePwBox')) updatePwBox(u);
   $('#peRoleHelp').textContent = ROLE_HELP[peRole] || '';
   $('#pePassLabel').textContent = becomingAdmin ? 'Password for them (needed to become admin)' : 'Reset their password (leave empty to keep)';
 }
@@ -1495,17 +1776,22 @@ $('#peForm').addEventListener('submit', async e => {
   e.preventDefault();
   const u = user(peId); if (!u) return;
   try {
+    const pw1 = $('#pePw1').value, pw2 = $('#pePw2').value, pwOn = $('#pePwOn').checked;
+    const willBeAdmin = (isAdmin() ? peRole : u.role) === 'admin';
+    if ((pw1 || pw2) && pw1 !== pw2) { toast("The two passwords don't match", 'err'); return; }
+    if (pwOn && !u.has_password && !pw1) { toast(willBeAdmin ? 'Admins need a password — type one in' : 'Type a password, or turn the switch off', 'err'); return; }
+    if (pw1 && pw1.length < 6) { toast('Passwords need at least 6 characters', 'err'); return; }
     const fields = { display_name: $('#peName').value, avatar_url: $('#peAvatar').value, bio: $('#peBio').value, color: peColor };
     if (isAdmin() && $('#peUser').value.trim() && $('#peUser').value.trim().toLowerCase() !== (u.username || '')) fields.username = $('#peUser').value;
     await act('user.update', { id: u.id, fields });
     if (isAdmin() && peRole !== u.role) {
       if (u.id === S.me.id && peRole !== 'admin' && !await confirmBox('Stop being an admin?', "You'll lose admin powers and log in with just your username from now on.", 'Yes, give up admin')) { closeModal('profileEdit'); return; }
-      await act('user.setRole', { id: u.id, role: peRole, password: $('#pePass').value || undefined });
-    } else if (isAdmin() && u.role === 'admin' && u.id !== S.me.id && $('#pePass').value) {
-      await act('user.setPassword', { id: u.id, password: $('#pePass').value });
+      await act('user.setRole', { id: u.id, role: peRole, password: pw1 || undefined });
+    } else if (pwOn && pw1) {
+      await act('user.setPassword', { id: u.id, password: pw1 });
     }
+    if (!pwOn && u.has_password && !willBeAdmin) await act('user.clearPassword', { id: u.id });
     if (isAdmin() && u.id !== S.me.id && $('#peAllowed').checked === !!u.blocked) await act('user.setBlocked', { id: u.id, blocked: !$('#peAllowed').checked });
-    if ($('#peMyPass').value && u.id === S.me.id) await act('user.setPassword', { id: u.id, password: $('#peMyPass').value });
     closeModal('profileEdit'); toast('Profile saved');
   } catch (err) {}
 });
@@ -1584,7 +1870,7 @@ function renderWheelSide() {
   if (document.activeElement !== entriesEl && !entriesDirty) entriesEl.value = entriesText();
   const wheelIds = new Set(onWheelAll().map(e => e.id));
   const colsOn = S.collections.filter(c => c.on_wheel && nextOf(c.id) && wheelIds.has('c:' + c.id));
-  $('#colChips').innerHTML = colsOn.length ? `<div class="muted small">Also on the wheel:</div>` + colsOn.map(c => `<a href="#list" class="chip col-chip${skipped.has('c:' + c.id) ? ' off' : ''}">${ic('library-big')} ${esc(c.name)} · next: ${esc(nextOf(c.id).title)}</a>`).join('') : '';
+  $('#colChips').innerHTML = colsOn.length ? `<div class="muted small">Also on the wheel:</div>` + colsOn.map(c => `<a href="#collection/${esc(c.id)}" class="chip col-chip${skipped.has('c:' + c.id) ? ' off' : ''}">${ic('library-big')} ${esc(c.name)} · next: ${esc(nextOf(c.id).title)}</a>`).join('') : '';
   const sk = [...pool().filter(m => skipped.has(m.id)).map(m => esc(m.title)), ...S.collections.filter(c => skipped.has('c:' + c.id)).map(c => ic('library-big') + ' ' + esc(c.name))];
   $('#skippedBox').classList.toggle('hidden', !sk.length);
   $('#skippedChips').innerHTML = sk.map(t => `<span class="chip">${t}</span>`).join('');
@@ -1606,6 +1892,7 @@ function renderView() {
   else if (view === 'crew') renderCrew();
   else if (view === 'profile') renderProfile();
   else if (view === 'log') renderLog();
+  else if (view === 'collection') renderCollectionPage();
 }
 function renderAll() {
   if (!S.me) return;

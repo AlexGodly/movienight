@@ -110,7 +110,7 @@ async function authUser(req) {
   if (!token) return null;
   const { rows } = await pool.query(
     `UPDATE mn_sessions s SET last_seen = now() FROM mn_users u WHERE s.token_hash = $1 AND u.id = s.user_id AND NOT u.blocked RETURNING u.*`, [sha(token)]);
-  return rows[0] ? normalizeRow(rows[0]) : null;
+  return rows[0] ? { ...normalizeRow(rows[0]), _tok: sha(token) } : null;
 }
 async function newSession(c, user, ua) {
   const token = crypto.randomBytes(32).toString('base64url');
@@ -319,6 +319,13 @@ const ACTIONS = {
     await t.set('settings', 'wheel', { value: { wheel_cap: cap } });
     return { summary: cap ? `set the wheel cap to ${cap}` : 'removed the wheel cap' };
   },
+  async 'settings.taste'(t, u, p) {
+    needAdmin(u);
+    const n = (v, d, lo, hi) => { const x = Number(v); return Number.isFinite(x) ? Math.max(lo, Math.min(hi, Math.round(x))) : d; };
+    const value = { strength: n(p.strength, 3, 0, 50), min_week: n(p.min_week, 1, 1, 20), min_month: n(p.min_month, 2, 1, 50), min_year: n(p.min_year, 4, 1, 200) };
+    await t.set('settings', 'taste', { value });
+    return { summary: `changed the trophy rules (strength ${value.strength}, minimums ${value.min_week}/${value.min_month}/${value.min_year})` };
+  },
   async 'item.unwatch'(t, u, p) {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
     await t.set('items', item.id, { status: 'pool', watched_at: null });
@@ -387,7 +394,7 @@ const ACTIONS = {
     const { rows: cnt } = await t.c.query('SELECT COUNT(*)::int n FROM mn_users');
     const f = {
       username, display_name: clean(p.display_name, 40) || username, avatar_url: cleanUrl(p.avatar_url), color: clean(p.color, 20) || COLORS[cnt[0].n % COLORS.length],
-      role, password_hash: role === 'admin' ? hashPassword(validPassword(p.password)) : null,
+      role, password_hash: role === 'admin' || p.password ? hashPassword(validPassword(p.password)) : null,
       sort_order: (await maxOrder(t.c, 'mn_users')) + 1, created_at: new Date().toISOString(),
     };
     const id = uid();
@@ -422,7 +429,6 @@ const ACTIONS = {
     }
     const f = { role };
     if (role === 'admin' && (p.password || !target.password_hash)) f.password_hash = hashPassword(validPassword(p.password));
-    if (role !== 'admin') f.password_hash = null;
     await t.set('users', target.id, f);
     if (target.id !== u.id) await t.c.query('DELETE FROM mn_sessions WHERE user_id=$1', [target.id]); // must log in again
     return { summary: role === 'admin' ? `made ${target.display_name} an admin` : role === 'viewer' ? `made ${target.display_name} view-only` : `made ${target.display_name} a regular member` };
@@ -430,11 +436,21 @@ const ACTIONS = {
   async 'user.setPassword'(t, u, p) {
     const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
     if (target.id !== u.id) needAdmin(u);
-    if (target.role !== 'admin') fail(400, 'Only admins have passwords');
-    if (target.id === u.id && !isAdmin(u)) fail(403, 'Not allowed');
+    const had = !!target.password_hash;
     await t.c.query('UPDATE mn_users SET password_hash=$1 WHERE id=$2', [hashPassword(validPassword(p.password)), target.id]);
-    if (target.id !== u.id) await t.c.query('DELETE FROM mn_sessions WHERE user_id=$1', [target.id]);
-    await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes) VALUES ($1,$2,$3,$4)', [u.id, 'user', target.id === u.id ? 'changed their password' : `changed ${target.display_name}'s password`, []]);
+    // sign out their other devices (keep the session that made the change)
+    await t.c.query('DELETE FROM mn_sessions WHERE user_id=$1 AND token_hash<>$2', [target.id, target.id === u.id ? u._tok || '' : '']);
+    const what = had ? 'changed' : 'added';
+    await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes) VALUES ($1,$2,$3,$4)', [u.id, 'user', target.id === u.id ? `${what} a password on their profile` : `${what} a password on ${target.display_name}'s profile`, []]);
+    return { summary: '' };
+  },
+  async 'user.clearPassword'(t, u, p) {
+    const target = await getRow(t.c, 'users', p.id); if (!target) fail(404, 'That person is gone');
+    if (target.id !== u.id) needAdmin(u);
+    if (target.role === 'admin') fail(400, 'Admins always need a password');
+    if (!target.password_hash) return { summary: '' };
+    await t.c.query('UPDATE mn_users SET password_hash=NULL WHERE id=$1', [target.id]);
+    await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes) VALUES ($1,$2,$3,$4)', [u.id, 'user', target.id === u.id ? 'removed the password from their profile' : `removed the password from ${target.display_name}'s profile`, []]);
     return { summary: '' };
   },
   async 'user.setBlocked'(t, u, p) {
@@ -571,8 +587,8 @@ async function route(req) {
     const user = rows[0];
     if (!user) { noteFail(username); fail(404, 'No one with that username — ask Alex for yours'); }
     if (user.blocked) fail(403, 'This username is blocked from logging in — ask an admin');
-    if (user.role === 'admin') {
-      if (!body.password) return json({ needs_password: true });
+    if (user.role === 'admin' || user.password_hash) {
+      if (!body.password) return json({ needs_password: true, admin: user.role === 'admin' });
       if (!checkPassword(String(body.password), user.password_hash)) { noteFail(username); fail(401, 'Wrong password'); }
     }
     failures.delete(username);
@@ -599,7 +615,7 @@ async function route(req) {
   if (path === '/act' && req.method === 'POST') {
     const fn = ACTIONS[body.op];
     if (!fn) fail(400, 'Unknown action');
-    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'seen.add', 'seen.remove'].includes(body.op)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
+    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'seen.add', 'seen.remove'].includes(body.op) && !(['user.setPassword', 'user.clearPassword'].includes(body.op) && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});
