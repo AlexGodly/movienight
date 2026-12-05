@@ -1691,7 +1691,9 @@ function renderProfile() {
     </div>
     <div class="segmented view-toggle ptab-view" data-lvtoggle><button data-lv="list" class="${gridMode ? '' : 'active'}">${ic('list')} List</button><button data-lv="grid" class="${gridMode ? 'active' : ''}">${ic('layout-grid')} Grid</button></div>
     <div class="ptab-body">${ptab === 'wheel' ? `
-    ${cards(onWheel, () => 'pool')}${cols.length ? `<div class="col-rows" style="margin-top:8px">${cols.map(c => colCardHtml(c)).join('')}</div>` : ''}${!onWheel.length && !cols.length ? '<p class="muted small">Nothing right now.</p>' : ''}
+    ${gridMode
+      ? `<div class="movie-list grid">${onWheel.map(m => gridCard(m, { mode: 'pool' })).join('')}${cols.map(c => colCardHtml(c)).join('')}</div>`
+      : `${cards(onWheel, () => 'pool')}${cols.length ? `<div class="col-rows" style="margin-top:8px">${cols.map(c => colCardHtml(c)).join('')}</div>` : ''}`}${!onWheel.length && !cols.length ? '<p class="muted small">Nothing right now.</p>' : ''}` : ptab === 'seen' ? `
     ${u.id === S.me.id ? `<form class="seen-add" id="seenAdd">
       <input id="saTitle" placeholder="Seen a movie that isn't on the list? Add it here…" autocomplete="off" required>
       <input id="saYear" placeholder="Year" inputmode="numeric" maxlength="6">
