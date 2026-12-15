@@ -127,7 +127,7 @@ async function fullState(me) {
     pool.query('SELECT * FROM mn_users ORDER BY sort_order, created_at'),
     pool.query('SELECT * FROM mn_items ORDER BY sort_order, added_at'),
     pool.query('SELECT * FROM mn_collections ORDER BY sort_order, added_at'),
-    pool.query('SELECT id, at, user_id, kind, summary, reverted, reverted_by, reverted_at, jsonb_array_length(changes) > 0 AS undoable FROM mn_log ORDER BY id DESC LIMIT 400'),
+    pool.query('SELECT id, at, user_id, kind, summary, reverted, reverted_by, reverted_at, jsonb_array_length(changes) > 0 AS undoable, ref FROM mn_log ORDER BY id DESC LIMIT 400'),
     pool.query('SELECT id, value FROM mn_settings'),
   ]);
   return {
@@ -186,6 +186,14 @@ function itemFields(p) {
   if ('collection_id' in p) o.collection_id = clean(p.collection_id, 40);
   if ('position' in p) o.position = p.position == null ? null : Number(p.position) | 0;
   return o;
+}
+// Admins may set anyone's rating; everyone else can only set (or clear) their own.
+function mergeRatings(u, current, incoming) {
+  const next = cleanRatings(incoming);
+  if (isAdmin(u)) return next;
+  const out = { ...(current || {}) };
+  if (next[u.id] != null) out[u.id] = next[u.id]; else delete out[u.id];
+  return out;
 }
 function cleanRatings(r) {
   const o = {};
@@ -275,7 +283,7 @@ const ACTIONS = {
   },
   async 'item.watch'(t, u, p) {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
-    await t.set('items', item.id, { status: 'watched', watched_at: new Date().toISOString(), ratings: cleanRatings(p.ratings) });
+    await t.set('items', item.id, { status: 'watched', watched_at: new Date().toISOString(), ratings: p.ratings ? mergeRatings(u, item.ratings, p.ratings) : (item.ratings || {}) });
     let extra = '';
     const next = clean(p.next_title, 200);
     if (next) {
@@ -287,8 +295,12 @@ const ACTIONS = {
   },
   async 'item.rate'(t, u, p) {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
-    await t.set('items', item.id, { ratings: cleanRatings(p.ratings) });
-    return { summary: `updated ratings for “${item.title}”` };
+    if (item.status === 'seen') fail(400, 'That one is only on someone’s seen list');
+    const before = item.ratings || {}, after = mergeRatings(u, before, p.ratings);
+    if (JSON.stringify(before) === JSON.stringify(after)) return { summary: '' };
+    await t.set('items', item.id, { ratings: after });
+    const onlyMine = Object.keys({ ...before, ...after }).every(k => k === u.id || before[k] === after[k]);
+    return { summary: onlyMine ? (after[u.id] != null ? `rated “${item.title}” ${after[u.id]}/10` : `cleared their rating for “${item.title}”`) : `updated ratings for “${item.title}”` };
   },
   async 'item.invite'(t, u, p) {
     const item = await getRow(t.c, 'items', p.id); if (!item) fail(404, 'That movie is gone');
@@ -521,6 +533,17 @@ const ACTIONS = {
     for (const id of (p.ids || []).slice(0, 200)) await t.set('users', String(id), { sort_order: ++i });
     return { summary: 'reordered the crew' };
   },
+  async 'spin.log'(t, u, p) {
+    const title = clean(p.title, 200); if (!title) fail(400, 'Nothing picked');
+    const via = p.mode === 'reel' ? 'the reel' : 'the wheel';
+    await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes, ref) VALUES ($1,$2,$3,$4,$5)', [u.id, 'spin', `${p.reroll ? 're-rolled' : 'spun'} ${via} and got “${title}”`, [], clean(p.item_id, 40) || null]);
+    return { summary: '' };
+  },
+  async 'me.notify'(t, u, p) {
+    const mode = ['all', 'invited', 'off'].includes(p.mode) ? p.mode : 'all';
+    await rawWrite(t.c, 'settings', 'notify:' + u.id, { id: 'notify:' + u.id, value: { mode } });
+    return { summary: '' };
+  },
   async 'log.revert'(t, u, p) { return revertOrRedo(t, u, p, 'revert'); },
   async 'log.redo'(t, u, p) { return revertOrRedo(t, u, p, 'redo'); },
   async 'import.legacy'(t, u, p) {
@@ -657,7 +680,7 @@ async function route(req) {
   if (path === '/act' && req.method === 'POST') {
     const fn = ACTIONS[body.op];
     if (!fn) fail(400, 'Unknown action');
-    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'seen.add', 'seen.remove', 'batch'].includes(body.op) && !(['user.setPassword', 'user.clearPassword'].includes(body.op) && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
+    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'item.rate', 'seen.add', 'seen.remove', 'batch', 'spin.log', 'me.notify'].includes(body.op) && !(['user.setPassword', 'user.clearPassword'].includes(body.op) && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});
