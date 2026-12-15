@@ -1,6 +1,7 @@
 // Movie Night API — Neon Function
 import postgres from 'postgres';
 import crypto from 'node:crypto';
+import webpush from 'web-push';
 
 const sqlc = postgres(process.env.DATABASE_URL, { max: 5, idle_timeout: 20, connect_timeout: 15, prepare: false, ssl: /localhost/.test(process.env.DATABASE_URL || '') ? false : 'require', onnotice: () => {} });
 const wrap = s => ({ query: async (text, params = []) => ({ rows: await s.unsafe(text, params) }) });
@@ -137,7 +138,40 @@ async function fullState(me) {
     collections: cols.rows.map(normalizeRow),
     log: log.rows.map(r => ({ ...normalizeRow(r), id: Number(r.id) })),
     settings: Object.fromEntries(settings.rows.map(r => [r.id, r.value])),
+    push_key: VAPID_PUBLIC || null,
   };
+}
+
+/* ---------- web push (system notifications, even with the site closed) ---------- */
+const VAPID_PUBLIC = process.env.VAPID_PUBLIC || '', VAPID_PRIVATE = process.env.VAPID_PRIVATE || '';
+if (VAPID_PUBLIC && VAPID_PRIVATE) webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:movienight@example.com', VAPID_PUBLIC, VAPID_PRIVATE);
+const pushHash = endpoint => crypto.createHash('sha256').update(String(endpoint)).digest('hex').slice(0, 40);
+// send to every saved device of the given users; drops devices the browser says are gone
+async function sendPush(userIds, payload) {
+  if (!VAPID_PUBLIC || !VAPID_PRIVATE || !userIds.length) return 0;
+  const { rows } = await pool.query('SELECT id, user_id, sub FROM mn_push WHERE user_id = ANY($1)', [userIds]);
+  let sent = 0;
+  await Promise.all(rows.map(async r => {
+    try {
+      await webpush.sendNotification(r.sub, JSON.stringify(payload), { TTL: 3600, urgency: 'high', timeout: 8000 });
+      sent++;
+    } catch (e) {
+      if (e.statusCode === 404 || e.statusCode === 410) await pool.query('DELETE FROM mn_push WHERE id=$1', [r.id]).catch(() => {});
+      else console.error('push failed', e.statusCode || e.message);
+    }
+  }));
+  return sent;
+}
+async function spinTargets(spinner, itemId) {
+  const [{ rows: users }, { rows: prefs }, item] = await Promise.all([
+    pool.query('SELECT id FROM mn_users WHERE NOT blocked AND id <> $1', [spinner]),
+    pool.query("SELECT id, value FROM mn_settings WHERE id LIKE 'notify:%'"),
+    itemId ? getRow(pool, 'items', itemId) : null,
+  ]);
+  const mode = Object.fromEntries(prefs.map(r => [r.id.slice(7), r.value?.mode || 'all']));
+  const invited = new Set(Object.keys(item?.invites || {}));
+  if (item?.recommended_by && item.notify !== false) invited.add(item.recommended_by);
+  return users.map(u => u.id).filter(id => (mode[id] || 'all') === 'all' || (mode[id] === 'invited' && invited.has(id)));
 }
 
 /* ---------- actions ---------- */
@@ -536,8 +570,34 @@ const ACTIONS = {
   async 'spin.log'(t, u, p) {
     const title = clean(p.title, 200); if (!title) fail(400, 'Nothing picked');
     const via = p.mode === 'reel' ? 'the reel' : 'the wheel';
-    await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes, ref) VALUES ($1,$2,$3,$4,$5)', [u.id, 'spin', `${p.reroll ? 're-rolled' : 'spun'} ${via} and got “${title}”`, [], clean(p.item_id, 40) || null]);
+    const itemId = clean(p.item_id, 40) || null;
+    const { rows } = await t.c.query('INSERT INTO mn_log (user_id, kind, summary, changes, ref) VALUES ($1,$2,$3,$4,$5) RETURNING id', [u.id, 'spin', `${p.reroll ? 're-rolled' : 'spun'} ${via} and got “${title}”`, [], itemId]);
+    const item = itemId ? await getRow(t.c, 'items', itemId) : null;
+    const colName = item?.collection_id ? (await getRow(t.c, 'collections', item.collection_id))?.name : null;
+    return { summary: '', after: async () => {
+      const to = await spinTargets(u.id, itemId);
+      const invites = new Set(Object.keys(item?.invites || {}));
+      // one payload per person so "you're invited" is personal
+      await Promise.all(to.map(id => sendPush([id], {
+        title: `${u.display_name} ${p.reroll ? 're-rolled' : 'spun'} the ${p.mode === 'reel' ? 'reel' : 'wheel'}`,
+        body: `${title}${item?.year ? ` (${item.year})` : ''}${colName ? ` · ${colName}` : ''}${invites.has(id) ? '\nYou asked for an invite to this one!' : ''}`,
+        icon: item?.poster_url || null, tag: 'spin-' + rows[0].id, url: '#wheel',
+      })));
+    } };
+  },
+  async 'push.subscribe'(t, u, p) {
+    const sub = p.sub;
+    if (!sub || typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint) || !sub.keys?.p256dh || !sub.keys?.auth) fail(400, 'That browser didn’t give a valid push subscription');
+    const clean2 = { endpoint: sub.endpoint.slice(0, 1000), keys: { p256dh: String(sub.keys.p256dh).slice(0, 200), auth: String(sub.keys.auth).slice(0, 100) } };
+    await t.c.query(`INSERT INTO mn_push (id, user_id, sub, ua) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO UPDATE SET user_id=EXCLUDED.user_id, sub=EXCLUDED.sub, ua=EXCLUDED.ua`, [pushHash(clean2.endpoint), u.id, clean2, clean(p.ua, 200)]);
     return { summary: '' };
+  },
+  async 'push.unsubscribe'(t, u, p) {
+    if (p.endpoint) await t.c.query('DELETE FROM mn_push WHERE id=$1 AND user_id=$2', [pushHash(p.endpoint), u.id]);
+    return { summary: '' };
+  },
+  async 'push.test'(t, u, p) {
+    return { summary: '', after: async () => { const n = await sendPush([u.id], { title: 'Movie Night', body: 'Notifications work! You’ll get one like this when someone spins.', tag: 'test', url: '#wheel' }); if (!n) fail(400, 'No devices are set up for notifications yet'); } };
   },
   async 'me.notify'(t, u, p) {
     const mode = ['all', 'invited', 'off'].includes(p.mode) ? p.mode : 'all';
@@ -680,7 +740,7 @@ async function route(req) {
   if (path === '/act' && req.method === 'POST') {
     const fn = ACTIONS[body.op];
     if (!fn) fail(400, 'Unknown action');
-    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'item.rate', 'seen.add', 'seen.remove', 'batch', 'spin.log', 'me.notify'].includes(body.op) && !(['user.setPassword', 'user.clearPassword'].includes(body.op) && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
+    if (me.role === 'viewer' && !(body.op === 'user.update' && body.payload?.id === me.id) && !['item.invite', 'item.seen', 'item.rate', 'seen.add', 'seen.remove', 'batch', 'spin.log', 'me.notify', 'push.subscribe', 'push.unsubscribe', 'push.test'].includes(body.op) && !(['user.setPassword', 'user.clearPassword'].includes(body.op) && body.payload?.id === me.id)) fail(403, 'You have view-only access — ask an admin if you want to make changes');
     const result = await tx(async c => {
       const t = new Tx(c, me);
       const r = await fn(t, me, body.payload || {});
@@ -688,6 +748,7 @@ async function route(req) {
       if (r?.summary) await t.log(body.op.split('.')[0], r.summary);
       return r;
     });
+    if (typeof result?.after === 'function') await result.after(); // after commit (e.g. push notifications)
     return json({ ok: !result?.conflict, conflict: !!result?.conflict, id: result?.id || null, ...(await fullState(await getRow(pool, 'users', me.id) || me)), me: publicUser(await getRow(pool, 'users', me.id) || me) });
   }
 

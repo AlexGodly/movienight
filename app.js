@@ -53,7 +53,7 @@ async function api(path, body) {
 }
 function applyState(d) {
   if (!d || d.unchanged) { if (d?.me) S.me = d.me; return false; }
-  for (const k of ['version', 'users', 'items', 'collections', 'log', 'settings', 'me']) if (k in d) S[k] = d[k];
+  for (const k of ['version', 'users', 'items', 'collections', 'log', 'settings', 'me', 'push_key']) if (k in d) S[k] = d[k];
   checkSpins();
   return true;
 }
@@ -74,15 +74,53 @@ function checkSpins() {
     if (mode === 'invited' && !(m && inviteIds(m).includes(S.me.id))) continue;
     const invited = m && inviteIds(m).includes(S.me.id);
     const text = `${uname(l.user_id)} ${l.summary}${invited ? ' — you asked for an invite!' : ''}`;
-    toast(text, 'spin');
-    try {
-      if ('Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible') {
-        const n = new Notification('Movie Night', { body: text, tag: 'mn-spin-' + l.id, icon: m?.poster_url || undefined });
-        n.onclick = () => { window.focus(); n.close(); };
-      }
-    } catch (e) {}
+    if (document.visibilityState === 'visible') toast(text, 'spin'); // system notifications come from the push service
   }
 }
+/* ---------- push notifications (work with the site closed) ---------- */
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isStandalone = () => window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true;
+let swReg = null, pushState = 'unknown';
+async function getSW() {
+  if (!('serviceWorker' in navigator)) return null;
+  if (!swReg) swReg = await navigator.serviceWorker.register('sw.js', { scope: './' }).catch(() => null);
+  return swReg;
+}
+function b64ToBytes(b64) { const s = (b64 + '='.repeat((4 - b64.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/'); const raw = atob(s); return Uint8Array.from(raw, c => c.charCodeAt(0)); }
+async function currentSub() { const r = await getSW(); return r ? r.pushManager.getSubscription() : null; }
+async function refreshPushState() {
+  if (!pushSupported()) pushState = 'unsupported';
+  else if (Notification.permission === 'denied') pushState = 'denied';
+  else pushState = (Notification.permission === 'granted' && await currentSub()) ? 'on' : 'off';
+  if (view === 'crew') renderNotifCard();
+}
+async function enablePush() {
+  if (!S.push_key) { toast('Notifications aren’t set up on the server yet', 'err'); return; }
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { toast(perm === 'denied' ? 'Notifications are blocked — allow them for this site in your browser settings' : 'Notifications weren’t allowed', 'err'); await refreshPushState(); return; }
+  const reg = await getSW(); await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  const key = b64ToBytes(S.push_key);
+  if (sub && sub.options?.applicationServerKey && new Uint8Array(sub.options.applicationServerKey).toString() !== key.toString()) { await sub.unsubscribe(); sub = null; }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  await act('push.subscribe', { sub: sub.toJSON(), ua: navigator.userAgent.slice(0, 200) }, { quiet: true });
+  toast('Notifications are on for this device');
+  await refreshPushState();
+}
+async function disablePush({ silent = false } = {}) {
+  const sub = await currentSub().catch(() => null);
+  if (sub) { try { await act('push.unsubscribe', { endpoint: sub.endpoint }, { quiet: true }); } catch (e) {} await sub.unsubscribe().catch(() => {}); }
+  if (!silent) toast('Notifications are off for this device');
+  await refreshPushState();
+}
+// keep the server's copy of this device fresh (subscriptions can rotate)
+async function syncPush() {
+  if (!pushSupported() || Notification.permission !== 'granted' || !S.push_key) { refreshPushState(); return; }
+  try { const sub = await currentSub(); if (sub) await api('/act', { op: 'push.subscribe', payload: { sub: sub.toJSON(), ua: navigator.userAgent.slice(0, 200) } }); } catch (e) {}
+  refreshPushState();
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data?.type === 'mn-push') poll(); });
 let busy = 0;
 async function act(op, payload = {}, { quiet = false } = {}) {
   busy++; setSync('busy');
@@ -105,12 +143,7 @@ async function poll() {
 }
 function startPolling() {
   clearInterval(pollTimer);
-  let tick = 0;
-  pollTimer = setInterval(() => {
-    tick++;
-    if (document.visibilityState === 'visible') poll();
-    else if (tick % 4 === 0 && notifyMode() !== 'off' && 'Notification' in window && Notification.permission === 'granted') poll();
-  }, 4000);
+  pollTimer = setInterval(() => { if (document.visibilityState === 'visible') poll(); }, 4000);
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') poll(); });
 window.addEventListener('focus', poll);
@@ -175,6 +208,7 @@ $('#setupForm').addEventListener('submit', async e => {
   } catch (err) { $('#setupErr').textContent = err.message; }
 });
 $('#signOut').addEventListener('click', async () => {
+  await disablePush({ silent: true }).catch(() => {}); // this device shouldn't keep getting someone's alerts
   try { await api('/logout', {}); } catch (e) {}
   signedOut();
 });
@@ -184,6 +218,7 @@ function enterApp() {
   startPolling();
   route();
   renderAll();
+  syncPush();
 }
 
 /* ---------- lookups ---------- */
@@ -1925,19 +1960,29 @@ function renderNotifCard() {
   const mode = notifyMode();
   $$('#notifMode [data-nm]').forEach(b => b.classList.toggle('active', b.dataset.nm === mode));
   $('#notifHelp').textContent = { all: 'You’ll hear about every spin anyone makes.', invited: 'Only when the wheel lands on a movie you asked to be invited to.', off: 'No spin alerts.' }[mode];
-  const sup = 'Notification' in window, perm = sup ? Notification.permission : 'unsupported';
-  const b = $('#notifPerm');
-  b.classList.toggle('hidden', mode === 'off' || perm === 'granted' || !sup);
-  b.disabled = perm === 'denied';
-  b.innerHTML = perm === 'denied' ? `${ic('bell-off')} Pop-ups are blocked in this browser’s site settings` : `${ic('bell')} Also show pop-ups when this tab is in the background`;
+  const box = $('#pushBox');
+  if (mode === 'off') { box.innerHTML = ''; return; }
+  if (pushState === 'unsupported') box.innerHTML = isIOS() && !isStandalone()
+    ? `<p class="push-note">${ic('bell-off')} On iPhone/iPad: tap Share → <b>Add to Home Screen</b>, open Movie Night from there, then turn notifications on.</p>`
+    : `<p class="push-note">${ic('bell-off')} This browser can’t show system notifications. Chrome, Edge or Firefox can.</p>`;
+  else if (pushState === 'denied') box.innerHTML = `<p class="push-note">${ic('bell-off')} Notifications are blocked for this site. Click the icon left of the address bar → Notifications → Allow, then reload.</p>`;
+  else if (pushState === 'on') box.innerHTML = `<p class="push-note on">${ic('check')} This device gets a notification for every spin — even with the site closed.</p>
+      <div class="row-actions"><button class="btn sm ghost" id="pushTest">${ic('bell-ring')} Send me a test</button><button class="link muted-link" id="pushOff">Turn off on this device</button></div>`;
+  else box.innerHTML = `<button class="btn gold sm" id="pushOn">${ic('bell-ring')} Turn on notifications on this device</button><p class="muted small">Works with the tab or browser closed. Do it on every device you want them on (PC, phone…).</p>`;
 }
 $('#notifMode').addEventListener('click', async e => {
   const b = e.target.closest('[data-nm]'); if (!b) return;
   try { await act('me.notify', { mode: b.dataset.nm }); toast({ all: 'You’ll get a heads-up on every spin', invited: 'Only spins of movies you’re invited to', off: 'Spin alerts are off' }[b.dataset.nm]); } catch (err) {}
 });
-$('#notifPerm').addEventListener('click', async () => {
-  try { const r = await Notification.requestPermission(); toast(r === 'granted' ? 'Pop-ups are on for this device' : 'Pop-ups weren’t allowed'); } catch (e) {}
-  renderNotifCard();
+$('#pushBox').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  b.disabled = true;
+  try {
+    if (b.id === 'pushOn') await enablePush();
+    else if (b.id === 'pushOff') await disablePush();
+    else if (b.id === 'pushTest') { await act('push.test', {}); toast('Test sent — it should pop up in a second'); }
+  } catch (err) { if (!(err instanceof ApiError)) toast('Couldn’t turn on notifications: ' + (err.message || err), 'err'); }
+  finally { b.disabled = false; }
 });
 $('#crewSearch').addEventListener('input', () => renderCrew());
 $('#crewGrid').addEventListener('click', e => {
