@@ -1699,7 +1699,12 @@ document.addEventListener('click', async e => {
     e.preventDefault();
     const what = open.dataset.open;
     closeAll();
-    if (what === 'app') openApp();
+    if (what === 'app') {
+      // On a phone the button is the download itself; elsewhere show both.
+      if (/Android/i.test(navigator.userAgent)) { location.href = APP_LATEST.android; toast('Downloading the latest Movie Night app…'); }
+      else if (isIOS()) { location.href = APP_LATEST.ios; toast('Downloading the latest Movie Night app — install it with Sideloadly or AltStore'); }
+      else openApp();
+    }
     else if (what === 'add') openAdd();
     else if (what === 'collection') openCollection();
     else if (what === 'newUser') openNewUser();
@@ -1942,6 +1947,11 @@ function renderTrophies() {
 // (MAJOR.FEATURE.FIX.WEBSITE, like MediaFlow and VALOWISH) is the website version it matches.
 const SITE_VERSION = 23;
 const APP_REPO = 'AlexGodly/movienight-app';
+// Always the newest build: every release also carries these fixed file names.
+const APP_LATEST = {
+  android: `https://github.com/${APP_REPO}/releases/latest/download/MovieNight-Android.apk`,
+  ios: `https://github.com/${APP_REPO}/releases/latest/download/MovieNight-iOS.ipa`,
+};
 let appRelease = null;
 async function latestApp() {
   if (appRelease) return appRelease;
@@ -1956,11 +1966,12 @@ const mb = a => a ? ` · ${(a.size / 1048576).toFixed(0)} MB` : '';
 async function openApp() {
   openModal('app');
   const el = $('#appDl');
+  el.innerHTML = `<div class="app-btns"><a class="btn gold big" href="${APP_LATEST.android}">${ic('download')} Android</a><a class="btn ghost big" href="${APP_LATEST.ios}">${ic('download')} iPhone (.ipa)</a></div>`;
   try {
     const r = await latestApp();
     const ua = navigator.userAgent, android = /Android/i.test(ua), ios = isIOS();
-    const androidBtn = r.apk ? `<a class="btn ${ios ? 'ghost' : 'gold'} big" href="${esc(r.apk.browser_download_url)}">${ic('download')} Android${mb(r.apk)}</a>` : '';
-    const iosBtn = r.ipa ? `<a class="btn ${ios ? 'gold' : 'ghost'} big" href="${esc(r.ipa.browser_download_url)}">${ic('download')} iPhone (.ipa)${mb(r.ipa)}</a>` : '';
+    const androidBtn = `<a class="btn ${ios ? 'ghost' : 'gold'} big" href="${APP_LATEST.android}">${ic('download')} Android${mb(r.apk)}</a>`;
+    const iosBtn = `<a class="btn ${ios ? 'gold' : 'ghost'} big" href="${APP_LATEST.ios}">${ic('download')} iPhone (.ipa)${mb(r.ipa)}</a>`;
     el.innerHTML = `
       <div class="app-ver">${ic('circle-check')} <b>${esc(r.name)}</b><span class="muted small"> · ${dateStr(r.date)} · this website is v${SITE_VERSION}</span></div>
       <div class="app-btns">${ios ? iosBtn + androidBtn : androidBtn + iosBtn}</div>
@@ -1969,9 +1980,7 @@ async function openApp() {
         ${!android ? `<div><b>${ic('smartphone')} iPhone</b><ol><li>Download the .ipa on your computer or phone.</li><li>Install it with <a href="https://sideloadly.io" target="_blank" rel="noopener">Sideloadly</a> or <a href="https://altstore.io" target="_blank" rel="noopener">AltStore</a> (free Apple ID).</li><li>For notifications with the app closed, also add this website to your Home Screen and turn them on in Crew → Settings.</li></ol></div>` : ''}
       </div>
       <a class="link small" href="${esc(r.url)}" target="_blank" rel="noopener">${ic('external-link')} All downloads and what's new</a>`;
-  } catch (e) {
-    el.innerHTML = `<p class="muted small">The first version of the app is on its way — check back in a little while.</p><a class="btn ghost" href="https://github.com/${APP_REPO}/releases" target="_blank" rel="noopener">${ic('external-link')} Releases page</a>`;
-  }
+  } catch (e) { /* the direct links above still work */ }
 }
 
 /* ---------- crew ---------- */
