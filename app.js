@@ -517,7 +517,7 @@ function route() {
   profileId = view === 'profile' ? (arg || S.me?.id) : null;
   if (view === 'collection' && arg !== collectionId) colPageTab = 'all';
   collectionId = view === 'collection' ? arg : null;
-  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.view === view || (view === 'profile' && a.dataset.view === 'crew') || (view === 'collection' && a.dataset.view === 'list')));
+  $$('#tabs a, #bottomNav a').forEach(a => a.classList.toggle('active', a.dataset.view === view || (view === 'profile' && a.dataset.view === 'crew') || (view === 'collection' && a.dataset.view === 'list') || (view === 'log' && a.dataset.view === 'crew')));
   $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
   $('#meDrop').classList.remove('open');
   if (view !== 'list') { $('#batchBar').classList.remove('show'); document.body.classList.remove('selecting'); }
@@ -1221,7 +1221,9 @@ function renderListTools(tab) {
     ? [['default', 'List order'], ['az', 'Title A → Z'], ['za', 'Title Z → A'], ['avg', 'Best average rating'], ['mine', 'My rating'], ['new', 'Newest added'], ['old', 'Oldest added'], ['year', 'Release year'], ['seen', 'Most seen before'], ['invites', 'Most invites']]
     : [['default', 'List order'], ['az', 'Name A → Z'], ['za', 'Name Z → A'], ['new', 'Newest added'], ['old', 'Oldest added']];
   const n = movies ? lfActive() : (f.by ? 1 : 0);
+  el.classList.toggle('open', !!lfOpen);
   el.innerHTML = `
+    <button class="btn sm ghost lt-toggle" data-lftoggle>${ic('sliders-horizontal')} Filters${n ? ` <span class="pill">${n}</span>` : ''}</button>
     <label class="lt-field">${ic('arrow-up-down')}<select data-lf="sort">${sorts.map(([v, l]) => opt(v, l, sorts.some(x => x[0] === f.sort) ? f.sort : 'default')).join('')}</select></label>
     <span class="lt-sep"></span>
     <span class="lt-label">${ic('sliders-horizontal')} Filter</span>
@@ -1237,7 +1239,9 @@ $('#listTools').addEventListener('change', e => {
   const k = e.target.dataset.lf; if (!k) return;
   local.lf = { ...lf(), [k]: e.target.value }; saveLocal(); renderList();
 });
+let lfOpen = false;
 $('#listTools').addEventListener('click', e => {
+  if (e.target.closest('[data-lftoggle]')) { lfOpen = !lfOpen; $('#listTools').classList.toggle('open', lfOpen); return; }
   if (!e.target.closest('[data-lfclear]')) return;
   local.lf = { sort: lf().sort }; saveLocal(); renderList();
 });
@@ -1695,7 +1699,8 @@ document.addEventListener('click', async e => {
     e.preventDefault();
     const what = open.dataset.open;
     closeAll();
-    if (what === 'add') openAdd();
+    if (what === 'app') openApp();
+    else if (what === 'add') openAdd();
     else if (what === 'collection') openCollection();
     else if (what === 'newUser') openNewUser();
     else if (what === 'import') { fillUserSelect($('#iBy'), S.me.id, { none: true }); updatePreview(); openModal('import'); setTimeout(() => $('#iText').focus(), 50); }
@@ -1930,6 +1935,43 @@ function renderTrophies() {
   $('#cabinet').innerHTML = ppl.length ? ppl.map(u => { const c = counts[u.id]; return `<div class="cab-row">${ulink(u.id, true)}<div class="cab-count">${c.year ? `<span class="y">${CUPS.year} ${c.year}</span>` : ''}${c.month ? `<span>${CUPS.month} ${c.month}</span>` : ''}${c.week ? `<span>${CUPS.week} ${c.week}</span>` : ''}</div></div>`; }).join('')
     : `<p class="muted small">Empty for now. The first trophy is handed out when the first week with rated movies ends.</p>`;
   $('#hallOfFame').innerHTML = all.length ? all.map(t => `<div class="hof-row"><div class="hic">${CUPS[t.type]}</div><div>${ulink(t.w.id)}<div class="s">${KIND[t.type].replace('Best taste of the ', 'Best of the ')} · ${esc(t.range.label)}</div></div><div class="v">${fmt2(t.w.taste)}</div></div>`).join('') : `<p class="muted small">No trophies yet.</p>`;
+}
+
+/* ---------- the mobile app (GitHub releases of AlexGodly/movienight-app) ---------- */
+// Website version: each published update of the site is one number. The app's last number
+// (MAJOR.FEATURE.FIX.WEBSITE, like MediaFlow and VALOWISH) is the website version it matches.
+const SITE_VERSION = 23;
+const APP_REPO = 'AlexGodly/movienight-app';
+let appRelease = null;
+async function latestApp() {
+  if (appRelease) return appRelease;
+  const r = await fetch(`https://api.github.com/repos/${APP_REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' } });
+  if (!r.ok) throw new Error('No release yet');
+  const j = await r.json();
+  const pick = re => (j.assets || []).find(a => re.test(a.name));
+  appRelease = { name: j.name || j.tag_name, url: j.html_url, date: j.published_at, apk: pick(/-Android\.apk$/), arm64: pick(/-Android-arm64-v8a\.apk$/), ipa: pick(/-iOS-unsigned\.ipa$/) };
+  return appRelease;
+}
+const mb = a => a ? ` · ${(a.size / 1048576).toFixed(0)} MB` : '';
+async function openApp() {
+  openModal('app');
+  const el = $('#appDl');
+  try {
+    const r = await latestApp();
+    const ua = navigator.userAgent, android = /Android/i.test(ua), ios = isIOS();
+    const androidBtn = r.apk ? `<a class="btn ${ios ? 'ghost' : 'gold'} big" href="${esc(r.apk.browser_download_url)}">${ic('download')} Android${mb(r.apk)}</a>` : '';
+    const iosBtn = r.ipa ? `<a class="btn ${ios ? 'gold' : 'ghost'} big" href="${esc(r.ipa.browser_download_url)}">${ic('download')} iPhone (.ipa)${mb(r.ipa)}</a>` : '';
+    el.innerHTML = `
+      <div class="app-ver">${ic('circle-check')} <b>${esc(r.name)}</b><span class="muted small"> · ${dateStr(r.date)} · this website is v${SITE_VERSION}</span></div>
+      <div class="app-btns">${ios ? iosBtn + androidBtn : androidBtn + iosBtn}</div>
+      <div class="app-how">
+        ${!ios ? `<div><b>${ic('smartphone')} Android</b><ol><li>Download the APK and open it.</li><li>If asked, allow installing from your browser.</li><li>Log in with your username. New versions install from inside the app.</li></ol>${r.arm64 ? `<p class="muted small">Smaller download for most phones: <a href="${esc(r.arm64.browser_download_url)}">arm64 APK${mb(r.arm64)}</a></p>` : ''}</div>` : ''}
+        ${!android ? `<div><b>${ic('smartphone')} iPhone</b><ol><li>Download the .ipa on your computer or phone.</li><li>Install it with <a href="https://sideloadly.io" target="_blank" rel="noopener">Sideloadly</a> or <a href="https://altstore.io" target="_blank" rel="noopener">AltStore</a> (free Apple ID).</li><li>For notifications with the app closed, also add this website to your Home Screen and turn them on in Crew → Settings.</li></ol></div>` : ''}
+      </div>
+      <a class="link small" href="${esc(r.url)}" target="_blank" rel="noopener">${ic('external-link')} All downloads and what's new</a>`;
+  } catch (e) {
+    el.innerHTML = `<p class="muted small">The first version of the app is on its way — check back in a little while.</p><a class="btn ghost" href="https://github.com/${APP_REPO}/releases" target="_blank" rel="noopener">${ic('external-link')} Releases page</a>`;
+  }
 }
 
 /* ---------- crew ---------- */
@@ -2254,6 +2296,7 @@ function renderHeader() {
   $('#ddHead').innerHTML = `${avatar(me.id)}<div><b>${esc(me.display_name)}</b><div class="muted small">${ROLE_LABEL[me.role] || 'Member'}${me.username ? ' · @' + esc(me.username) : ''}</div></div>`;
   $('#ddProfile').href = '#profile/' + me.id;
   $('#poolCount').textContent = wheelEntries().length + skipped.size;
+  $('#bnCount').textContent = wheelEntries().length + skipped.size || '';
   document.body.classList.toggle('is-admin', isAdmin());
   document.body.classList.toggle('is-viewer', isViewer());
   entriesEl.readOnly = isViewer();
